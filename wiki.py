@@ -1978,13 +1978,28 @@ def cmd_index(args) -> int:
     return 0
 
 
+DEJAVU_RECALL = ("- `dejavu memory search <the thing in plain words>` also searches the wiki pages, by meaning when an "
+                 "embeddings key is set; open a `wiki:<slug>` hit with `wiki read <slug>`. `dejavu <terms>` searches "
+                 "past session transcripts for what was said.")
+
+
+def agent_prompt() -> str:
+    """prompts/agent.md, the recall and save instructions a session gets. When dejavu is on PATH it can
+    search the same pages by meaning, so the recall list names it."""
+    text = (CODE / "prompts/agent.md").read_text().rstrip()
+    if shutil.which("dejavu"):
+        anchor = "Follow `[[slug]]` links."
+        text = text.replace(anchor, f"{anchor}\n{DEJAVU_RECALL}", 1)
+    return text
+
+
 def cmd_context(args) -> int:
     ensure_repo()
     if args.budget_chars < 1:
         raise Usage("--budget-chars must be at least 1")
     data = context_with_notes(resolve_cwd(args.cwd or os.getcwd()), args.budget_chars)
     if args.instructions:  # how to recall and save, for a session-start hook; on top of the budget
-        data["text"] = ((CODE / "prompts/agent.md").read_text().rstrip() + "\n\n" + data["text"]).rstrip()
+        data["text"] = (agent_prompt() + "\n\n" + data["text"]).rstrip()
         data["chars"] = len(data["text"])
     out(args, data, data["text"].rstrip())
     return 0
@@ -2012,8 +2027,7 @@ def cmd_hook(args) -> int:
                 seen = any('"type":"USER_INPUT"' in line and MEMORY_MARK in line for line in fh)
         if not seen:
             ensure_repo()
-            text = ((CODE / "prompts/agent.md").read_text().rstrip() + "\n\n"
-                    + context_with_notes(resolve_cwd(cwd), 16000)["text"]).rstrip()
+            text = (agent_prompt() + "\n\n" + context_with_notes(resolve_cwd(cwd), 16000)["text"]).rstrip()
     except Exception:  # noqa: BLE001 - a hook must never break the session it runs in
         text = ""
     if args.format == "text":

@@ -167,6 +167,20 @@ class WikiSmoke(Base):
         full = self.j("context", "--cwd", self.alpha, "--instructions")
         self.assertEqual(full["chars"], len(full["text"]))
         self.assertIn("wiki note --type", full["text"])
+        # the recall list names dejavu only when it is on PATH
+        no_dejavu = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
+                                    if d and not (Path(d) / "dejavu").exists())
+        fake_bin = self.tmp / "fake-bin"
+        fake_bin.mkdir(exist_ok=True)
+        (fake_bin / "dejavu").write_text("#!/bin/sh\n")
+        (fake_bin / "dejavu").chmod(0o755)
+        for path, expected in ((no_dejavu, False), (f"{fake_bin}{os.pathsep}{no_dejavu}", True)):
+            r = subprocess.run([sys.executable, str(WIKI_PY), "context", "--cwd", self.alpha, "--instructions"],
+                               env={**self.env, "PATH": path}, capture_output=True, text=True, check=True)
+            self.assertEqual("dejavu memory search" in r.stdout, expected)
+            hook = subprocess.run([sys.executable, str(WIKI_PY), "hook", "text"], input=json.dumps({"cwd": self.alpha}),
+                                  env={**self.env, "PATH": path}, capture_output=True, text=True, check=True)
+            self.assertEqual("dejavu memory search" in hook.stdout, expected)
         tiny = self.j("context", "--cwd", self.alpha, "--budget-chars", "60")
         self.assertLessEqual(tiny["chars"], 60)
         self.assertTrue(tiny["headerCut"])
