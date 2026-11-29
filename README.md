@@ -1,8 +1,16 @@
 # wiki-memory
 
-Long-term memory for coding agents, kept as a wiki. Agents write short notes while they work, a model pass files each note on the topic page where it belongs, and every new session starts with the pages for its project already loaded.
+Coding agents forget what they learned when a session ends. wiki-memory gives them a long-term memory: a folder of Markdown pages, one page per subject, kept in a git repo on your machine.
 
-It follows Andrej Karpathy's ["LLM wiki"](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern: raw sources stay untouched, a model maintains interlinked Markdown pages, and a small CLI indexes, checks and versions them. `wiki` is one Python file with no dependencies beyond Python 3.9 and git.
+It works in three steps:
+
+1. When a session starts, the agent gets the pages for the project it is working in.
+2. When the agent learns something worth keeping, it saves a short note with `wiki note`.
+3. Once a night, a model reads the new notes and files each one on the page where it belongs.
+
+One installer sets it up for Claude Code, Codex, Droid, OpenCode, Pi, omp and Antigravity.
+
+wiki-memory works with [dejavu](https://github.com/safzanpirani/dejavu), a search tool for agent sessions by the same author. `wiki search` finds pages by their exact words. With dejavu installed, an agent can also find a page by what it means, and search the past sessions the pages were written from. [Search by meaning with dejavu](#search-by-meaning-with-dejavu) explains how the two fit together.
 
 ```
 session starts ──► wiki context ──► index + project hub + core pages + recent notes
@@ -10,19 +18,21 @@ agent learns   ──► wiki note    ──► inbox/  (one file, no model, no 
 scheduled pass ──► wiki fold    ──► pages/  (a sandboxed model run, one git commit)
 ```
 
+The design follows Andrej Karpathy's ["LLM wiki"](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern: the raw sources stay untouched, a model maintains linked Markdown pages, and a small CLI indexes, checks and versions them. `wiki` is one Python file that needs only Python 3.9 and git.
+
 ## Why a wiki
 
-Claude Code's built-in memory stores one fact per file with an index per project. On the author's machines that grew to 1,583 files in 151 project folders, and 305 of those files mentioned the same server. Facts that span projects were copied into each project, and the copies drifted apart.
+Claude Code's built-in memory saves one fact per file, with a separate set of files for each project. On the author's machines that grew to 1,583 files in 151 project folders, and 305 of those files mentioned the same server. A fact that mattered to several projects got copied into each one, and the copies drifted apart.
 
-A wiki has one page per subject. The page about a server holds everything known about it, and each project's hub page links to it. After importing those 1,583 files the wiki had 695 pages. The block a session loads for one project is 16,000 characters: a scoped index, the project hub and the few pages marked `core`.
+A wiki keeps one page per subject. Everything known about that server sits on one page, and each project's hub page links to it. Importing the 1,583 files produced 695 pages. A session in one project loads about 16,000 characters of them: an index, the project's hub page and the few pages marked `core`.
 
 ## Why Python
 
-`wiki` is one file, `wiki.py`, of about 3,500 lines that imports only the standard library. The install is a `git clone` and a symlink. There is no package manager step, no build and no binary to download for your platform, and the hooks call the script by its full path. You can read the whole program before you let it edit your agent configs.
+`wiki` is a single file, `wiki.py`, of about 3,500 lines that uses only the standard library. Installing it means a `git clone` and a symlink. There is no package manager step, no build and no binary per platform, and you can read the whole program before you let it edit your agent configs.
 
-Most of what it does is text and git: parse frontmatter, follow `[[links]]`, run `git`, and start a headless agent in a sandbox. The model passes take minutes, so the language is not what you wait for.
+Most of the work is text and git: reading frontmatter, following `[[links]]`, running `git`, and starting a headless agent in a sandbox. The model passes take minutes, so the speed of the language makes no difference there.
 
-The cost is start-up time. A session-start hook takes about 0.3 seconds on a wiki of 700 pages, of which about 0.05 seconds is the interpreter starting. A compiled or Bun build would start faster. It would also need a runtime that fewer machines have, or a release for each platform. The adapters for omp, Pi and OpenCode are TypeScript because those agents load TypeScript.
+Python does cost start-up time. A session-start hook takes about 0.3 seconds on a wiki of 700 pages, and 0.05 seconds of that is the interpreter starting. A compiled build would start faster, but it would need a release for each platform. The adapters for omp, Pi and OpenCode are TypeScript because those agents load TypeScript.
 
 ## Quick start
 
@@ -87,45 +97,40 @@ Start a new agent session in any project. It now opens with that project's memor
 
 ## What a session sees
 
-`wiki context --cwd <project> --instructions` prints the block the hook injects:
+The hook runs `wiki context --cwd <project> --instructions` and gives its output to the agent. The block has four parts:
 
-1. How to recall and how to save (`prompts/agent.md`).
-2. An index: this project's pages, pages of related projects, global rules, and the triggers of gated pages.
+1. How to look things up and how to save (`prompts/agent.md`). When `dejavu` is on the `PATH`, this part also names `dejavu memory search`.
+2. An index of the pages that matter here: this project's pages, pages of related projects, global rules, and the trigger sentences of gated pages.
 3. The project's hub page and the pages tagged `core`, in full.
-4. Notes in scope that no fold has filed yet, newest first.
+4. Notes for this project that no fold has filed yet, newest first.
 
-`--budget-chars N` is a hard cap on parts 2 to 4 (default 16000). The instructions add about 2,500 characters on top.
+Parts 2 to 4 fit in 16,000 characters by default (`--budget-chars N` changes the cap). The instructions add about 2,500 characters on top.
 
-During the session the agent looks things up with `wiki search <terms>` and `wiki read <slug>`.
+Later in the session the agent looks things up with `wiki search <terms>` and `wiki read <slug>`.
 
 ## Search by meaning with dejavu
 
-`wiki search` matches literal words, so it misses a page that says the same thing in other words. [dejavu](https://github.com/safzanpirani/dejavu), a separate CLI by the same author, searches the same pages by meaning. It also searches the raw session transcripts the pages were built from. The two programs share no code and no database: wiki-memory writes the page files, and dejavu only reads them.
+`wiki search` matches exact words, so it misses a page that says the same thing in other words. [dejavu](https://github.com/safzanpirani/dejavu) fills that gap. It searches the same pages by meaning, and it searches your past agent sessions for what was said or run. The two tools share no code and no database: wiki-memory writes the pages, and dejavu only reads them.
 
 | | wiki-memory | dejavu |
 |---|---|---|
 | Stores | pages and inbox notes in a git repo | a SQLite index under `~/.cache/dejavu`: session transcripts and one vector per page passage |
 | Writes to the wiki | notes, folds and imports | nothing |
-| Recall | the block loaded at session start, `wiki search` (literal words), `wiki read` | `dejavu memory search` (literal words and meaning), `dejavu <terms>` and `dejavu transcript` for what was said in past sessions |
+| Recall | the block loaded at session start, `wiki search` (exact words), `wiki read` | `dejavu memory search` (exact words and meaning), `dejavu <terms>` and `dejavu transcript` for what was said in past sessions |
 
-The agent decides when to search. Nothing runs a search on every prompt. A session starts with the project's index and core pages, and the agent runs `dejavu memory search` only when it needs a fact that the loaded block does not hold.
+The agent searches only when it needs to. A session starts with the project's pages already loaded, and the agent runs `dejavu memory search` when it needs a fact that is not in them. Nothing searches on every prompt.
 
 ### Setup
 
 ```sh
-npm install -g @safzanpirani/dejavu
-export WIKI_HOME=~/.local/share/wiki-memory/wiki          # put this in your shell profile
+npm install -g @safzanpirani/dejavu        # version 0.7.0 or later
 mkdir -p ~/.config/dejavu && (umask 077; cat > ~/.config/dejavu/embed-key)   # paste an embeddings API key, then Ctrl-D
 dejavu memory embed
 ```
 
-dejavu reads the wiki at `$WIKI_HOME/pages` and does not read `~/.config/wiki-memory/env`. Without `WIKI_HOME` in the environment it looks in `~/.local/share/agent-wiki`, which is not where this installer puts the wiki.
+dejavu finds the wiki without any setup. It uses `WIKI_HOME` when that is set, then the `WIKI_HOME` line of `~/.config/wiki-memory/env`, then this installer's default location. Once `dejavu` is on the `PATH`, the block each session loads tells the agent about `dejavu memory search`, so you have nothing to add to your agent's instructions. Start a new session to pick it up.
 
-The block a session loads names only `wiki search`. Add this line to the agent's instructions file so the agent also searches by meaning:
-
-```
-To find a wiki page by meaning, run `dejavu memory search <the question in plain words>` and open a `wiki:<slug>` hit with `wiki read <slug>`. To find what was said or run in an earlier session, run `dejavu <terms>`.
-```
+Without a key, `dejavu memory search` still finds pages by keyword and sends nothing over the network.
 
 ### How a search works
 
