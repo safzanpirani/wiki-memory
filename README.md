@@ -123,9 +123,7 @@ The agent searches only when it needs to. A session starts with the project's pa
 ### Setup
 
 ```sh
-# dejavu 0.7.0 or later; pick the file for your platform from https://github.com/safzanpirani/dejavu/releases/latest
-curl -fsSL -o ~/.local/bin/dejavu https://github.com/safzanpirani/dejavu/releases/latest/download/dejavu-darwin-arm64
-chmod +x ~/.local/bin/dejavu
+npm install -g @safzanpirani/dejavu        # 0.7.0 or later; release binaries: github.com/safzanpirani/dejavu/releases
 mkdir -p ~/.config/dejavu && (umask 077; cat > ~/.config/dejavu/embed-key)   # paste an embeddings API key, then Ctrl-D
 dejavu memory embed
 ```
