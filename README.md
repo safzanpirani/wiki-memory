@@ -98,6 +98,54 @@ Start a new agent session in any project. It now opens with that project's memor
 
 During the session the agent looks things up with `wiki search <terms>` and `wiki read <slug>`.
 
+## Search by meaning with dejavu
+
+`wiki search` matches literal words, so it misses a page that says the same thing in other words. [dejavu](https://github.com/safzanpirani/dejavu), a separate CLI by the same author, searches the same pages by meaning. It also searches the raw session transcripts the pages were built from. The two programs share no code and no database: wiki-memory writes the page files, and dejavu only reads them.
+
+| | wiki-memory | dejavu |
+|---|---|---|
+| Stores | pages and inbox notes in a git repo | a SQLite index under `~/.cache/dejavu`: session transcripts and one vector per page passage |
+| Writes to the wiki | notes, folds and imports | nothing |
+| Recall | the block loaded at session start, `wiki search` (literal words), `wiki read` | `dejavu memory search` (literal words and meaning), `dejavu <terms>` and `dejavu transcript` for what was said in past sessions |
+
+The agent decides when to search. Nothing runs a search on every prompt. A session starts with the project's index and core pages, and the agent runs `dejavu memory search` only when it needs a fact that the loaded block does not hold.
+
+### Setup
+
+```sh
+npm install -g @safzanpirani/dejavu
+export WIKI_HOME=~/.local/share/wiki-memory/wiki          # put this in your shell profile
+mkdir -p ~/.config/dejavu && (umask 077; cat > ~/.config/dejavu/embed-key)   # paste an embeddings API key, then Ctrl-D
+dejavu memory embed
+```
+
+dejavu reads the wiki at `$WIKI_HOME/pages` and does not read `~/.config/wiki-memory/env`. Without `WIKI_HOME` in the environment it looks in `~/.local/share/agent-wiki`, which is not where this installer puts the wiki.
+
+The block a session loads names only `wiki search`. Add this line to the agent's instructions file so the agent also searches by meaning:
+
+```
+To find a wiki page by meaning, run `dejavu memory search <the question in plain words>` and open a `wiki:<slug>` hit with `wiki read <slug>`. To find what was said or run in an earlier session, run `dejavu <terms>`.
+```
+
+### How a search works
+
+`dejavu memory embed` splits each page into passages at headings and paragraphs. Every passage carries the page title and its section heading, and gets one vector. A search builds two rankings:
+
+1. Keyword: every word of the query must appear in the page. Pages with the words in their title or summary rank first, then pages with the exact phrase, then pages by how often the words occur.
+2. Meaning: the query is embedded and each page scores the cosine similarity of its closest passage. A page counts only when that score is at least 0.65 and within 0.06 of the best page, so a query about something the wiki does not cover returns nothing.
+
+Reciprocal rank fusion (k = 60) merges the two rankings. Text output names a page `wiki:<slug>`; with `--json` each result says whether it matched by `keyword`, `semantic` or `both`, and gives its similarity. Vectors are compared by exact cosine on every search, with no vector database. On the author's wiki of 896 pages (3,710 passages) a search takes about 1.6 seconds, most of it the round trip to the embeddings API.
+
+### Keeping the vectors current
+
+dejavu tracks each passage by a hash of its text. When a fold edits a page, only the passages that changed are embedded again, and an edited passage loses its old vector at the next sync, which every search runs first. A search therefore never returns wording the page no longer has.
+
+`wiki nightly` has no embed step. Either run `dejavu memory embed` on its own schedule after the nightly pass, or let searches catch up: at most every 10 minutes a search also embeds up to 200 waiting passages. After a large `wiki import`, run `dejavu memory embed` once.
+
+### What leaves the machine
+
+Page text goes to the embeddings provider only after you store a key. Gated pages (a `gated` key in the frontmatter, which `wiki note --gated` writes) are never sent and never searched, and neither are passages that look like they hold a credential. `~/.config/dejavu/memory-rules` holds back more pages by slug: `skip wiki:client-*` keeps those pages to keyword search and never sends them. The default provider is Gemini, and Google may use free-tier content to improve its products, so use a paid key for a private wiki. Any OpenAI-compatible `/embeddings` endpoint works too; the [dejavu README](https://github.com/safzanpirani/dejavu#search-memory-by-meaning) lists the settings.
+
 ## Seeing the wiki
 
 ```sh
@@ -232,7 +280,7 @@ Every command takes `--json`. Exit codes: 0 ok, 1 failed, 2 usage, 3 lint issues
 
 ## Limits
 
-- Search is literal. There is no embedding index; the loaded index and `wiki search` are the recall path.
+- `wiki search` is literal. Search by meaning needs dejavu, described in [Search by meaning with dejavu](#search-by-meaning-with-dejavu).
 - A model rewrites pages, so a fold can drop or blur a detail. `wiki verify`, `wiki diff` and `--page` notes exist for that reason.
 - The token estimate comes from one import with one model. Yours will differ.
 - Token and cost totals in `wiki status` are known only with the omp runner.
