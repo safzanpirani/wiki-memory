@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wiki</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #fbfbfa;
+    --surface: #ffffff;
+    --surface-2: #f4f4f2;
+    --ink: #18181b;
+    --ink-2: #3f3f46;
+    --muted: #71717a;
+    --border: #e4e4e7;
+    --border-strong: #d4d4d8;
+    --link: #1d4ed8;
+    --link-hover: #1e40af;
+    --redlink: #b91c1c;
+    --accent-soft: #eff6ff;
+    --code-bg: #f4f4f5;
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05);
+    --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  :root.dark {
+    color-scheme: dark;
+    --bg: #111215;
+    --surface: #16181d;
+    --surface-2: #1c1f26;
+    --ink: #e4e4e7;
+    --ink-2: #d4d4d8;
+    --muted: #8e929f;
+    --border: #262932;
+    --border-strong: #353945;
+    --link: #60a5fa;
+    --link-hover: #93c5fd;
+    --redlink: #f87171;
+    --accent-soft: rgba(96, 165, 250, 0.12);
+    --code-bg: #1b1e25;
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.65 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; color: var(--link-hover); }
+  a.redlink { color: var(--redlink); text-decoration: underline dotted; }
+
+  /* Top bar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: 52px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0 16px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-serif);
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: -0.02em;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .brand:hover { text-decoration: none; color: var(--ink); }
+  .brand-count {
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .icon-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-2);
+    border-radius: 6px;
+    height: 32px;
+    padding: 0 9px;
+    font: 13px/1 var(--font-sans);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .icon-btn:hover { background: var(--surface-2); color: var(--ink); }
+  .icon-btn.active { background: var(--accent-soft); color: var(--link); }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    border: 1px solid var(--border);
+  }
+
+  /* Search */
+  .search-wrap {
+    position: relative;
+    flex: 1;
+    max-width: 520px;
+    margin: 0 auto;
+  }
+  .search-input {
+    width: 100%;
+    height: 34px;
+    padding: 0 46px 0 12px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--ink);
+    font: 14px var(--font-sans);
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--link); background: var(--surface); }
+  .search-kbd {
+    position: absolute;
+    right: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    font: 11px var(--font-mono);
+    color: var(--muted);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 5px;
+    pointer-events: none;
+  }
+  .search-results {
+    position: absolute;
+    top: 40px;
+    left: 0;
+    right: 0;
+    max-height: 460px;
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    display: none;
+    z-index: 60;
+  }
+  .search-results.open { display: block; }
+  .search-item {
+    display: block;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .search-item:last-child { border-bottom: none; }
+  .search-item:hover, .search-item.sel { background: var(--accent-soft); text-decoration: none; }
+  .search-item-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .search-item-title { font-weight: 600; font-size: 14px; color: var(--ink); }
+  .search-item-kind { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+  .search-item-snip {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-top: 2px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* Layout shell */
+  .shell {
+    display: grid;
+    grid-template-columns: 264px minmax(0, 1fr) 224px;
+    min-height: calc(100vh - 52px);
+  }
+  .shell.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr) 224px; }
+  @media (max-width: 1120px) {
+    .shell { grid-template-columns: 248px minmax(0, 1fr); }
+    .shell.sidebar-collapsed { grid-template-columns: 0 minmax(0, 1fr); }
+    .rail { display: none; }
+  }
+  @media (max-width: 760px) {
+    .shell { grid-template-columns: minmax(0, 1fr); }
+    .sidebar { display: none; }
+  }
+
+  /* Left sidebar */
+  .sidebar {
+    position: sticky;
+    top: 52px;
+    height: calc(100vh - 52px);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .shell.sidebar-collapsed .sidebar { border-right: none; }
+  .sidebar-controls {
+    padding: 10px 12px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .filter-input {
+    width: 100%;
+    height: 30px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink);
+    font: 13px var(--font-sans);
+    outline: none;
+  }
+  .filter-input:focus { border-color: var(--link); }
+  .kind-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 8px;
+  }
+  .kind-pill {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--ink-2);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font: 11.5px/1.4 var(--font-sans);
+    cursor: pointer;
+  }
+  .kind-pill:hover { border-color: var(--border-strong); color: var(--ink); }
+  .kind-pill.active {
+    background: var(--ink);
+    color: var(--surface);
+    border-color: var(--ink);
+  }
+  .page-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px 8px 24px;
+  }
+  .page-row {
+    display: block;
+    padding: 6px 8px;
+    border-radius: 6px;
+    color: var(--ink-2);
+    font-size: 13.5px;
+    line-height: 1.35;
+    margin-bottom: 1px;
+  }
+  .page-row:hover { background: var(--surface-2); color: var(--ink); text-decoration: none; }
+  .page-row.active { background: var(--accent-soft); color: var(--link); font-weight: 600; }
+  .page-row-slug {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .page-row-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+
+  /* Main article column */
+  .main {
+    background: var(--surface);
+    min-width: 0;
+  }
+  .article-wrap {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 32px 36px 80px;
+  }
+  @media (max-width: 760px) {
+    .article-wrap { padding: 20px 18px 64px; }
+  }
+  .article-title {
+    font-family: var(--font-serif);
+    font-size: 32px;
+    line-height: 1.2;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0 0 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .article-summary {
+    font-size: 16px;
+    line-height: 1.6;
+    color: var(--ink-2);
+    margin: 0 0 12px;
+  }
+  .article-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-bottom: 24px;
+  }
+  .meta-slug { font-family: var(--font-mono); color: var(--ink-2); }
+  .meta-tag {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 0 6px;
+    font-size: 11.5px;
+    color: var(--ink-2);
+  }
+
+  /* Prose */
+  .prose { font-size: 15.5px; line-height: 1.7; color: var(--ink); }
+  .prose h1, .prose h2, .prose h3, .prose h4 {
+    scroll-margin-top: 68px;
+    color: var(--ink);
+    line-height: 1.3;
+  }
+  .prose h2 {
+    font-family: var(--font-serif);
+    font-size: 23px;
+    font-weight: 700;
+    margin: 30px 0 10px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--border);
+  }
+  .prose h3 {
+    font-size: 17px;
+    font-weight: 650;
+    margin: 22px 0 8px;
+  }
+  .prose h4 { font-size: 15px; font-weight: 650; margin: 18px 0 6px; }
+  .prose p { margin: 0 0 14px; }
+  .prose ul, .prose ol { margin: 0 0 14px; padding-left: 24px; }
+  .prose li { margin: 4px 0; }
+  .prose li > ul, .prose li > ol { margin: 4px 0; }
+  .prose blockquote {
+    margin: 14px 0;
+    padding: 6px 14px;
+    border-left: 3px solid var(--border-strong);
+    color: var(--ink-2);
+    background: var(--bg);
+  }
+  .prose code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: var(--code-bg);
+    padding: 1.5px 5px;
+    border-radius: 4px;
+  }
+  .code-block {
+    position: relative;
+    margin: 14px 0;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+  }
+  .code-block pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font: 13px/1.5 var(--font-mono);
+  }
+  .code-block pre code { background: transparent; padding: 0; font-size: inherit; }
+  .copy-btn {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted);
+    border-radius: 5px;
+    padding: 2px 7px;
+    font: 11px var(--font-sans);
+    cursor: pointer;
+    opacity: 0.75;
+  }
+  .copy-btn:hover { opacity: 1; color: var(--ink); }
+  .table-wrap { overflow-x: auto; margin: 14px 0; }
+  .prose table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  .prose th, .prose td {
+    text-align: left;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .prose th { background: var(--bg); font-weight: 600; }
+  .prose hr { border: none; border-top: 1px solid var(--border); margin: 24px 0; }
+
+  /* Article footer sections */
+  .footer-section {
+    margin-top: 36px;
+    padding-top: 18px;
+    border-top: 1px solid var(--border);
+  }
+  .footer-section h2 {
+    font-family: var(--font-serif);
+    font-size: 19px;
+    margin: 0 0 12px;
+  }
+  .backlink-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+  }
+  .backlink-card {
+    display: block;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+  }
+  .backlink-card:hover { border-color: var(--link); text-decoration: none; }
+  .backlink-card-title { font-weight: 600; font-size: 14px; color: var(--link); }
+  .backlink-card-sum {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-top: 3px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  details.meta-drawer {
+    margin-top: 14px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 12px;
+    background: var(--bg);
+    font-size: 13px;
+  }
+  details.meta-drawer summary { cursor: pointer; font-weight: 600; color: var(--ink-2); }
+  .history-list { list-style: none; padding: 0; margin: 10px 0 0; }
+  .history-list li {
+    padding: 4px 0;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    gap: 10px;
+    font-size: 12.5px;
+  }
+  .history-list li:last-child { border-bottom: none; }
+  .commit-sha { font-family: var(--font-mono); color: var(--muted); }
+  .commit-date { font-family: var(--font-mono); color: var(--muted); white-space: nowrap; }
+
+  /* Right rail */
+  .rail {
+    position: sticky;
+    top: 52px;
+    height: calc(100vh - 52px);
+    overflow-y: auto;
+    padding: 24px 16px;
+    border-left: 1px solid var(--border);
+    background: var(--bg);
+    font-size: 12.5px;
+  }
+  .rail-title {
+    font-weight: 650;
+    color: var(--ink);
+    margin: 0 0 8px;
+    font-size: 12.5px;
+  }
+  .toc-list { list-style: none; padding: 0; margin: 0 0 22px; }
+  .toc-list li { margin: 3px 0; }
+  .toc-list a {
+    display: block;
+    color: var(--muted);
+    padding: 2px 0 2px 8px;
+    border-left: 2px solid transparent;
+    line-height: 1.35;
+  }
+  .toc-list a:hover { color: var(--ink); text-decoration: none; }
+  .toc-list a.active { color: var(--link); border-left-color: var(--link); font-weight: 500; }
+  .toc-l3 a { padding-left: 18px; font-size: 12px; }
+  .rail-links { list-style: none; padding: 0; margin: 0; }
+  .rail-links li { margin: 4px 0; }
+  .rail-links a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Home & Inbox */
+  .home-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 24px;
+    margin-top: 20px;
+  }
+  @media (max-width: 760px) { .home-grid { grid-template-columns: 1fr; } }
+  .home-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    background: var(--bg);
+  }
+  .home-box h2 {
+    font-family: var(--font-serif);
+    font-size: 18px;
+    margin: 0 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+  .home-list { list-style: none; padding: 0; margin: 0; }
+  .home-list li {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 13.5px;
+  }
+  .home-list li:last-child { border-bottom: none; }
+  .home-list-sub { font-size: 12px; color: var(--muted); display: block; margin-top: 1px; }
+
+  .inbox-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    background: var(--bg);
+  }
+  .inbox-card h3 { margin: 0 0 6px; font-size: 16px; }
+  .inbox-meta { font-size: 12px; color: var(--muted); font-family: var(--font-mono); margin-bottom: 10px; }
+
+  /* Wikipedia hover preview tooltip */
+  .preview-card {
+    position: fixed;
+    z-index: 80;
+    width: 320px;
+    padding: 11px 13px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    pointer-events: none;
+    display: none;
+  }
+  .preview-card.show { display: block; }
+  .preview-title { font-weight: 650; font-size: 13.5px; color: var(--ink); margin-bottom: 3px; }
+  .preview-kind { font-size: 11px; color: var(--muted); font-family: var(--font-mono); margin-bottom: 5px; }
+  .preview-sum { font-size: 12.5px; line-height: 1.45; color: var(--ink-2); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <button class="icon-btn" id="toggle-sidebar" title="Toggle sidebar">[=]</button>
+  <a class="brand" href="/" id="brand-link">wiki <span class="brand-count" id="brand-count"></span></a>
+  <div class="search-wrap">
+    <input id="search-input" class="search-input" type="search" placeholder="Search pages and content..." autocomplete="off">
+    <span class="search-kbd">/</span>
+    <div id="search-results" class="search-results"></div>
+  </div>
+  <button class="icon-btn" id="nav-inbox">Inbox <span class="badge" id="inbox-count">0</span></button>
+  <button class="icon-btn" id="nav-random" title="Open a random page">Random</button>
+  <button class="icon-btn" id="theme-btn" title="Toggle light/dark theme">Theme</button>
+</header>
+
+<div class="shell" id="shell">
+  <aside class="sidebar">
+    <div class="sidebar-controls">
+      <input id="sidebar-filter" class="filter-input" type="search" placeholder="Filter index...">
+      <div class="kind-pills" id="kind-pills"></div>
+    </div>
+    <nav class="page-list" id="page-list"></nav>
+  </aside>
+
+  <main class="main">
+    <div class="article-wrap" id="article-wrap">Loading...</div>
+  </main>
+
+  <aside class="rail" id="rail"></aside>
+</div>
+
+<div class="preview-card" id="preview-card">
+  <div class="preview-title" id="preview-title"></div>
+  <div class="preview-kind" id="preview-kind"></div>
+  <div class="preview-sum" id="preview-sum"></div>
+</div>
+
+<script>
+const state = {
+  pages: [],
+  bySlug: new Map(),
+  counts: { total: 0, byKind: {}, inbox: 0, gatedHidden: 0 },
+  kind: 'all',
+  sidebarFilter: '',
+  currentSlug: null,
+  searchResults: [],
+  searchIndex: -1,
+};
+
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const slugify = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'section';
+
+// Theme
+(function initTheme() {
+  const saved = localStorage.getItem('wiki-theme');
+  const dark = saved ? saved === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.classList.toggle('dark', dark);
+})();
+document.getElementById('theme-btn').addEventListener('click', () => {
+  const dark = !document.documentElement.classList.contains('dark');
+  document.documentElement.classList.toggle('dark', dark);
+  localStorage.setItem('wiki-theme', dark ? 'dark' : 'light');
+});
+
+document.getElementById('toggle-sidebar').addEventListener('click', () => {
+  document.getElementById('shell').classList.toggle('sidebar-collapsed');
+});
+
+// Inline Markdown renderer
+function renderInline(raw) {
+  const tokens = [];
+  const hold = (html) => {
+    const id = `\u0000${tokens.length}\u0000`;
+    tokens.push(html);
+    return id;
+  };
+  // Apply Markdown to source text, then escape each value for its HTML context.
+  const inline = /`([^`\n]+)`|\[\[([^\]|#\n]+)(?:#[^\]|\n]*)?(?:\|([^\]\n]*))?\]\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  let s = esc(raw.replace(/\u0000/g, '\uFFFD').replace(inline, (_, code, target, label, externalLabel, url) => {
+    if (code !== undefined) return hold(`<code>${esc(code)}</code>`);
+    if (url !== undefined) return hold(`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(externalLabel)}</a>`);
+    const slug = target.trim().replace(/^wiki:\/\//, '').replace(/^\/+|\/+$/g, '').replace(/\.md$/, '');
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) return hold(esc((label || target).trim()));
+    const cls = state.bySlug.has(slug) ? 'wikilink' : 'wikilink redlink';
+    return hold(`<a class="${cls}" href="/page/${slug}" data-slug="${slug}">${esc((label || target).trim())}</a>`);
+  }));
+  // Bold, italic, strikethrough
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+}
+
+// Block Markdown renderer with TOC extraction
+function renderMarkdown(md) {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  const toc = [];
+  const usedIds = new Set();
+  const out = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+
+    // Fenced code block
+    const fence = line.match(/^```([^\s`]*)/);
+    if (fence) {
+      const lang = fence[1] || '';
+      const buf = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith('```')) {
+        buf.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      out.push(`<div class="code-block"><button class="copy-btn" type="button">Copy</button><pre><code data-lang="${esc(lang)}">${esc(buf.join('\n'))}</code></pre></div>`);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      out.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // Heading
+    const hm = line.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    if (hm) {
+      const level = Math.min(4, Math.max(2, hm[1].length));
+      const text = hm[2];
+      const base = `wiki-section-${slugify(text)}`;
+      let id = base;
+      let n = 2;
+      while (usedIds.has(id)) { id = `${base}-${n++}`; }
+      usedIds.add(id);
+      if (level <= 3) toc.push({ id, level, text });
+      out.push(`<h${level} id="${id}">${renderInline(text)}</h${level}>`);
+      i++;
+      continue;
+    }
+
+    // GFM Table
+    if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const splitRow = (r) => r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+      const headers = splitRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        rows.push(splitRow(lines[i]));
+        i++;
+      }
+      out.push(
+        '<div class="table-wrap"><table><thead><tr>' +
+        headers.map((h) => `<th>${renderInline(h)}</th>`).join('') +
+        '</tr></thead><tbody>' +
+        rows.map((r) => '<tr>' + headers.map((_, idx) => `<td>${renderInline(r[idx] || '')}</td>`).join('') + '</tr>').join('') +
+        '</tbody></table></div>'
+      );
+      continue;
+    }
+
+    // Blockquote
+    if (line.startsWith('>')) {
+      const buf = [];
+      while (i < lines.length && lines[i].startsWith('>')) {
+        buf.push(lines[i].replace(/^>\s?/, ''));
+        i++;
+      }
+      out.push(`<blockquote>${renderInline(buf.join(' '))}</blockquote>`);
+      continue;
+    }
+
+    // Lists (unordered or ordered)
+    if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
+      const ordered = /^\s*\d+\.\s+/.test(line);
+      const tag = ordered ? 'ol' : 'ul';
+      const items = [];
+      while (i < lines.length && /^\s*([-*+]|\d+\.)\s+/.test(lines[i])) {
+        let itemText = lines[i].replace(/^\s*([-*+]|\d+\.)\s+/, '');
+        i++;
+        while (i < lines.length && lines[i].trim() && !/^\s*([-*+]|\d+\.)\s+/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !lines[i].startsWith('```')) {
+          itemText += ' ' + lines[i].trim();
+          i++;
+        }
+        items.push(`<li>${renderInline(itemText)}</li>`);
+      }
+      out.push(`<${tag}>${items.join('')}</${tag}>`);
+      continue;
+    }
+
+    // Paragraph
+    const pbuf = [line.trim()];
+    i++;
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^#{1,4}\s/.test(lines[i]) &&
+      !lines[i].startsWith('```') &&
+      !lines[i].startsWith('>') &&
+      !/^\s*([-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !/^(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])
+    ) {
+      pbuf.push(lines[i].trim());
+      i++;
+    }
+    out.push(`<p>${renderInline(pbuf.join(' '))}</p>`);
+  }
+
+  return { html: out.join('\n'), toc };
+}
+
+// Sidebar rendering
+function renderKindPills() {
+  const order = ['all', 'project', 'tool', 'machine', 'topic', 'feedback', 'user'];
+  const el = document.getElementById('kind-pills');
+  el.innerHTML = order.map((k) => {
+    const count = k === 'all' ? state.counts.total : (state.counts.byKind[k] || 0);
+    if (k !== 'all' && !count) return '';
+    const active = state.kind === k ? 'active' : '';
+    return `<button class="kind-pill ${active}" data-kind="${k}">${k} ${count}</button>`;
+  }).join('');
+  el.querySelectorAll('.kind-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.kind = btn.dataset.kind;
+      renderKindPills();
+      renderSidebarList();
+    });
+  });
+}
+
+function renderSidebarList() {
+  const q = state.sidebarFilter.trim().toLowerCase();
+  const filtered = state.pages.filter((p) => {
+    if (state.kind !== 'all' && p.kind !== state.kind) return false;
+    if (!q) return true;
+    return p.slug.toLowerCase().includes(q) || p.title.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q);
+  });
+  const el = document.getElementById('page-list');
+  el.innerHTML = filtered.slice(0, 400).map((p) => {
+    const active = p.slug === state.currentSlug ? 'active' : '';
+    return `<a class="page-row ${active}" href="/page/${encodeURIComponent(p.slug)}" data-slug="${esc(p.slug)}">
+      <span class="page-row-slug">${esc(p.slug)}</span>
+      <span class="page-row-meta"><span>${esc(p.kind)}</span><span>${esc(p.updated)}</span></span>
+    </a>`;
+  }).join('') + (filtered.length > 400 ? `<div style="padding:8px;font-size:12px;color:var(--muted)">Showing 400 of ${filtered.length} pages. Use search above.</div>` : '');
+}
+
+document.getElementById('sidebar-filter').addEventListener('input', (e) => {
+  state.sidebarFilter = e.target.value;
+  renderSidebarList();
+});
+
+// Views
+async function renderHome(version) {
+  state.currentSlug = null;
+  document.title = 'wiki';
+  document.getElementById('nav-inbox').classList.remove('active');
+  renderSidebarList();
+  document.getElementById('rail').innerHTML = '';
+
+  const [recentRes, inboxRes] = await Promise.all([
+    fetch('/api/recent').then((r) => r.json()),
+    fetch('/api/inbox').then((r) => r.json()),
+  ]);
+  if (version !== navigationVersion) return;
+
+  const wrap = document.getElementById('article-wrap');
+  wrap.innerHTML = `
+    <h1 class="article-title">Agent Wiki</h1>
+    <p class="article-summary">${state.counts.total} pages across ${Object.keys(state.counts.byKind).length} kinds, with ${state.counts.inbox} pending inbox notes${state.counts.gatedHidden ? ` (${state.counts.gatedHidden} gated pages hidden)` : ''}.</p>
+    <div class="home-grid">
+      <section class="home-box">
+        <h2>Recently updated</h2>
+        <ul class="home-list">
+          ${recentRes.recent.map((p) => `<li>
+            <a href="/page/${encodeURIComponent(p.slug)}" data-slug="${esc(p.slug)}">${esc(p.title)}</a>
+            <span class="home-list-sub">${esc(p.slug)} &middot; ${esc(p.kind)} &middot; ${esc(p.updated)}</span>
+          </li>`).join('')}
+        </ul>
+      </section>
+      <section class="home-box">
+        <h2>Most connected hubs</h2>
+        <ul class="home-list">
+          ${recentRes.hubs.map((p) => `<li>
+            <a href="/page/${encodeURIComponent(p.slug)}" data-slug="${esc(p.slug)}">${esc(p.title)}</a>
+            <span class="home-list-sub">${p.backlinkCount} backlinks &middot; ${p.linkCount} outgoing &middot; ${esc(p.kind)}</span>
+          </li>`).join('')}
+        </ul>
+      </section>
+    </div>
+    ${inboxRes.notes.length ? `
+      <div class="footer-section">
+        <h2>Latest unfolded inbox notes (${inboxRes.notes.length})</h2>
+        <ul class="home-list">
+          ${inboxRes.notes.slice(0, 6).map((n) => `<li>
+            <strong>${esc(n.title)}</strong>
+            <span class="home-list-sub">${esc(n.type)} &middot; ${esc(n.host)} &middot; ${esc(n.created.slice(0, 16))}</span>
+          </li>`).join('')}
+        </ul>
+        <p style="margin-top:10px"><a href="/inbox" id="open-all-inbox">View all ${inboxRes.notes.length} inbox notes</a></p>
+      </div>` : ''}
+  `;
+  const allInbox = document.getElementById('open-all-inbox');
+  if (allInbox) allInbox.addEventListener('click', (e) => { e.preventDefault(); navigate('/inbox'); });
+}
+
+async function renderInbox(version) {
+  state.currentSlug = null;
+  document.title = 'Inbox — wiki';
+  document.getElementById('nav-inbox').classList.add('active');
+  renderSidebarList();
+  document.getElementById('rail').innerHTML = '';
+
+  const data = await fetch('/api/inbox').then((r) => r.json());
+  if (version !== navigationVersion) return;
+  const wrap = document.getElementById('article-wrap');
+  wrap.innerHTML = `
+    <h1 class="article-title">Pending Inbox Notes</h1>
+    <p class="article-summary">${data.notes.length} notes waiting for the next nightly fold.</p>
+    ${data.notes.length ? data.notes.map((n) => `
+      <article class="inbox-card">
+        <h3>${esc(n.title)}</h3>
+        <div class="inbox-meta">${esc(n.type)} &middot; ${esc(n.host)} &middot; ${esc(n.created)} &middot; ${esc(n.cwd)}</div>
+        <div class="prose">${renderMarkdown(n.body).html}</div>
+      </article>
+    `).join('') : '<p style="color:var(--muted)">Inbox is empty.</p>'}
+  `;
+}
+
+let tocObserver = null;
+async function renderPage(slug, version) {
+  state.currentSlug = slug;
+  document.getElementById('nav-inbox').classList.remove('active');
+  renderSidebarList();
+
+  const res = await fetch(`/api/page/${encodeURIComponent(slug)}`);
+  if (version !== navigationVersion) return;
+  const wrap = document.getElementById('article-wrap');
+  if (!res.ok) {
+    document.title = `${slug} — wiki`;
+    wrap.innerHTML = `<h1 class="article-title">${esc(slug)}</h1><p class="article-summary">This page does not exist yet.</p><p><a href="/">Return to Main Page</a></p>`;
+    document.getElementById('rail').innerHTML = '';
+    return;
+  }
+  const p = await res.json();
+  if (version !== navigationVersion) return;
+  document.title = `${p.title} — wiki`;
+
+  const { html, toc } = renderMarkdown(p.body);
+  const tagsHtml = (p.tags || []).map((t) => `<span class="meta-tag">${esc(t)}</span>`).join('');
+  wrap.innerHTML = `
+    <h1 class="article-title">${esc(p.title)}</h1>
+    ${p.summary ? `<p class="article-summary">${esc(p.summary)}</p>` : ''}
+    <div class="article-meta">
+      <span class="meta-slug">[[${esc(p.slug)}]]</span>
+      <span>${esc(p.kind)}</span>
+      ${p.updated ? `<span>updated ${esc(p.updated)}</span>` : ''}
+      <span>${p.links.length} links</span>
+      <span>${p.backlinks.length} backlinks</span>
+      ${tagsHtml}
+    </div>
+    <article class="prose">${html}</article>
+    ${p.backlinks.length ? `
+      <section class="footer-section">
+        <h2>What links here (${p.backlinks.length})</h2>
+        <div class="backlink-grid">
+          ${p.backlinks.map((b) => `<a class="backlink-card" href="/page/${encodeURIComponent(b.slug)}" data-slug="${esc(b.slug)}">
+            <div class="backlink-card-title">${esc(b.title)}</div>
+            <div class="backlink-card-sum">${esc(b.summary || b.slug)}</div>
+          </a>`).join('')}
+        </div>
+      </section>` : ''}
+    ${p.history.length ? `
+      <details class="meta-drawer">
+        <summary>Revision history (${p.history.length})</summary>
+        <ul class="history-list">
+          ${p.history.map((h) => `<li><span class="commit-sha">${esc(h.commit)}</span><span class="commit-date">${esc(h.date)}</span><span>${esc(h.subject)}</span></li>`).join('')}
+        </ul>
+      </details>` : ''}
+    ${p.sources.length ? `
+      <details class="meta-drawer">
+        <summary>Sources (${p.sources.length})</summary>
+        <ul class="history-list">
+          ${p.sources.map((s) => `<li><span class="commit-sha">${esc(s)}</span></li>`).join('')}
+        </ul>
+      </details>` : ''}
+  `;
+
+  // Wire copy buttons
+  wrap.querySelectorAll('.copy-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const code = btn.parentElement.querySelector('code').textContent;
+      navigator.clipboard.writeText(code).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      });
+    });
+  });
+
+  // Right rail (TOC + Backlinks)
+  const rail = document.getElementById('rail');
+  rail.innerHTML = `
+    ${toc.length ? `
+      <div class="rail-title">On this page</div>
+      <ul class="toc-list">
+        ${toc.map((t) => `<li class="toc-l${t.level}"><a href="#${t.id}" data-toc="${t.id}">${esc(t.text)}</a></li>`).join('')}
+      </ul>` : ''}
+    ${p.backlinks.length ? `
+      <div class="rail-title">Backlinks (${p.backlinks.length})</div>
+      <ul class="rail-links">
+        ${p.backlinks.slice(0, 20).map((b) => `<li><a href="/page/${encodeURIComponent(b.slug)}" data-slug="${esc(b.slug)}">${esc(b.slug)}</a></li>`).join('')}
+      </ul>` : ''}
+  `;
+
+  // Scroll-spy for TOC
+  if (tocObserver) tocObserver.disconnect();
+  const headings = toc.map((t) => document.getElementById(t.id)).filter(Boolean);
+  if (headings.length) {
+    tocObserver = new IntersectionObserver((entries) => {
+      const visible = entries.find((e) => e.isIntersecting);
+      if (!visible) return;
+      rail.querySelectorAll('.toc-list a').forEach((a) => a.classList.toggle('active', a.dataset.toc === visible.target.id));
+    }, { rootMargin: '-60px 0px -70% 0px' });
+    headings.forEach((h) => tocObserver.observe(h));
+  }
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+// Navigation
+let navigationVersion = 0;
+async function navigate(path, push = true) {
+  const version = ++navigationVersion;
+  hidePreview();
+  closeSearch();
+  if (tocObserver) tocObserver.disconnect();
+  if (push && window.location.pathname !== path) {
+    history.pushState({}, '', path);
+  }
+  try {
+    if (path === '/inbox') {
+      await renderInbox(version);
+    } else if (path.startsWith('/page/')) {
+      const slug = decodeURIComponent(path.slice('/page/'.length)).replace(/\/+$/, '');
+      await renderPage(slug, version);
+    } else {
+      await renderHome(version);
+    }
+  } catch {
+    if (version !== navigationVersion) return;
+    document.getElementById('article-wrap').textContent = 'Could not load this view. Reload to retry.';
+    document.getElementById('rail').textContent = '';
+  }
+}
+
+window.addEventListener('popstate', () => navigate(window.location.pathname, false));
+
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-slug]');
+  if (a && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+    e.preventDefault();
+    navigate(`/page/${encodeURIComponent(a.dataset.slug)}`);
+  }
+});
+document.getElementById('brand-link').addEventListener('click', (e) => {
+  if (!e.metaKey && !e.ctrlKey) { e.preventDefault(); navigate('/'); }
+});
+document.getElementById('nav-inbox').addEventListener('click', () => navigate('/inbox'));
+document.getElementById('nav-random').addEventListener('click', () => {
+  if (!state.pages.length) return;
+  const pick = state.pages[Math.floor(Math.random() * state.pages.length)];
+  navigate(`/page/${encodeURIComponent(pick.slug)}`);
+});
+
+// Wikipedia hover previews for [[wikilinks]]
+const previewCard = document.getElementById('preview-card');
+let previewTimer = null;
+function hidePreview() {
+  clearTimeout(previewTimer);
+  previewCard.classList.remove('show');
+}
+document.addEventListener('mouseover', (e) => {
+  const a = e.target.closest('a.wikilink[data-slug]');
+  if (!a) return;
+  const p = state.bySlug.get(a.dataset.slug);
+  if (!p) return;
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    document.getElementById('preview-title').textContent = p.title;
+    document.getElementById('preview-kind').textContent = `${p.slug} · ${p.kind}${p.updated ? ' · ' + p.updated : ''}`;
+    document.getElementById('preview-sum').textContent = p.summary || 'No summary.';
+    const rect = a.getBoundingClientRect();
+    const left = Math.min(window.innerWidth - 336, Math.max(12, rect.left));
+    const top = rect.bottom + 8 + 140 > window.innerHeight ? Math.max(60, rect.top - 130) : rect.bottom + 8;
+    previewCard.style.left = `${left}px`;
+    previewCard.style.top = `${top}px`;
+    previewCard.classList.add('show');
+  }, 180);
+});
+document.addEventListener('mouseout', (e) => {
+  if (e.target.closest('a.wikilink[data-slug]')) hidePreview();
+});
+
+// Search dropdown
+const searchInput = document.getElementById('search-input');
+const searchResultsEl = document.getElementById('search-results');
+let searchDebounce = null;
+let searchVersion = 0;
+function closeSearch() {
+  ++searchVersion;
+  clearTimeout(searchDebounce);
+  searchResultsEl.classList.remove('open');
+  state.searchIndex = -1;
+}
+function renderSearchDropdown() {
+  if (!state.searchResults.length) {
+    searchResultsEl.innerHTML = `<div style="padding:12px;font-size:13px;color:var(--muted)">No matching pages.</div>`;
+  } else {
+    searchResultsEl.innerHTML = state.searchResults.map((r, idx) => `
+      <a class="search-item ${idx === state.searchIndex ? 'sel' : ''}" href="/page/${encodeURIComponent(r.slug)}" data-slug="${esc(r.slug)}">
+        <div class="search-item-head">
+          <span class="search-item-title">${esc(r.title)}</span>
+          <span class="search-item-kind">${esc(r.kind)}</span>
+        </div>
+        <div class="search-item-snip">${esc(r.snippet || r.summary)}</div>
+      </a>
+    `).join('');
+  }
+  searchResultsEl.classList.add('open');
+}
+searchInput.addEventListener('input', () => {
+  closeSearch();
+  const version = searchVersion;
+  const q = searchInput.value.trim();
+  if (!q) return;
+  searchDebounce = setTimeout(async () => {
+    try {
+      const data = await fetch(`/api/search?q=${encodeURIComponent(q)}`).then((r) => r.json());
+      if (version !== searchVersion) return;
+      state.searchResults = data.results || [];
+      state.searchIndex = state.searchResults.length ? 0 : -1;
+      renderSearchDropdown();
+    } catch {
+      if (version !== searchVersion) return;
+      searchResultsEl.textContent = 'Search unavailable. Try again.';
+      searchResultsEl.classList.add('open');
+    }
+  }, 100);
+});
+searchInput.addEventListener('keydown', (e) => {
+  if (!searchResultsEl.classList.contains('open')) return;
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    state.searchIndex = Math.min(state.searchResults.length - 1, state.searchIndex + 1);
+    renderSearchDropdown();
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    state.searchIndex = Math.max(0, state.searchIndex - 1);
+    renderSearchDropdown();
+  } else if (e.key === 'Enter' && state.searchIndex >= 0 && state.searchResults[state.searchIndex]) {
+    e.preventDefault();
+    navigate(`/page/${encodeURIComponent(state.searchResults[state.searchIndex].slug)}`);
+    searchInput.blur();
+  } else if (e.key === 'Escape') {
+    closeSearch();
+    searchInput.blur();
+  }
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.search-wrap')) closeSearch();
+});
+
+// Keyboard shortcuts (/ or Cmd+K for search)
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+  } else if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
+    e.preventDefault();
+    searchInput.focus();
+  }
+});
+
+// Boot
+(async function boot() {
+  const idx = await fetch('/api/index').then((r) => r.json());
+  state.pages = idx.pages || [];
+  state.bySlug = new Map(state.pages.map((p) => [p.slug, p]));
+  state.counts = idx.counts || state.counts;
+  document.getElementById('brand-count').textContent = `${state.counts.total} pages`;
+  document.getElementById('inbox-count').textContent = state.counts.inbox;
+  renderKindPills();
+  renderSidebarList();
+  navigate(window.location.pathname, false);
+})().catch(() => {
+  document.getElementById('article-wrap').textContent = 'Could not load the wiki. Reload to retry.';
+});
+</script>
+</body>
+</html>

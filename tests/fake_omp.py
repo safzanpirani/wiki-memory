@@ -46,19 +46,57 @@ def page(slug, title, kind, scope, sources, body):
                                       f"tags: [test]\nsources:\n{src}updated: 2026-11-13\n---\n\n{body}\n")
 
 
+def cite(path, name, body):
+    head, prior = path.read_text()[4:].split("\n---\n", 1)
+    if "\nsources: []" in head:
+        head = head.replace("\nsources: []", f"\nsources:\n  - note/{name}")
+    elif "\nsources:\n" in head:
+        head = head.replace("\nsources:\n", f"\nsources:\n  - note/{name}\n", 1)
+    else:
+        head += f"\nsources:\n  - note/{name}"
+    path.write_text(f"---\n{head}\n---\n{prior.rstrip()}\n{body}\n")
+
+
 if prompt.startswith("You are running a serial merge pass"):
-    for n in re.findall(r"^- `wiki/inbox/([^`]+)`", prompt, re.M):
+    mode = os.environ.get("FAKE_OMP_FOLD_FAILURE")
+    if mode in ("delete-protected", "merge-loses-sources", "merge-local-target", "merge-ok"):
+        (pages / "old-topic.md").unlink()
+        if mode != "merge-local-target":
+            sources = ["archive/original.md"] if mode == "merge-ok" else []
+            page("survivor", "Survivor", "topic", "global", sources, "Merged fact.")
+        if mode != "delete-protected":
+            (cwd / "page-merges.json").write_text(json.dumps({"old-topic": "survivor"}))
+        sys.exit(0)
+    for n, kind in re.findall(r"^- `wiki/inbox/([^`]+)` \(kind: ([^)]+)\)", prompt, re.M):
         note = inbox / n
+        failure = os.environ.get("FAKE_OMP_FOLD_FAILURE")
+        if failure == "unlink" or (failure == "done" and kind == "done"):
+            note.unlink()
+            continue
         if n.startswith("_agent--"):  # an agent note: its fact lands on a page that cites the note
             head, fact = note.read_text().split("---\n", 2)[1:]
             meta = dict(line.split(": ", 1) for line in head.splitlines() if ": " in line)
             assert "gated" not in meta, f"a gated note reached the model: {n}"
+            src, item = re.search(r"wiki://([a-z0-9-]+)", fact), re.search(r"^Item: (.*)$", fact, re.M)
+            if kind.endswith("done") and src and item:  # only a `done` note closes an item: its bullet goes
+                closed = pages / f"{src.group(1)}.md"
+                closed.write_text("".join(line for line in closed.read_text().splitlines(True)
+                                          if line.strip() != f"- {item.group(1)}"))
+                note.unlink()
+                continue
+            if kind.endswith("page"):  # a page note's fact goes on the page it names
+                named = pages / f"{meta['page'].strip()}.md"
+                if failure in ("wrong-page", "rejected-page"):
+                    page("wrong" if failure == "wrong-page" else "Bad-Slug", "Wrong", "topic", "global", [f"note/{n}"], fact)
+                else:
+                    cite(named, n, f"- {fact.strip().splitlines()[0]}")
+                note.unlink()
+                continue
             local = meta["type"] in ("project", "reference") and meta.get("cwd")
             slug = f"agent-notes-{Path(meta['cwd']).name}" if local else "agent-notes"
             target = pages / f"{slug}.md"
             if target.exists():
-                target.write_text(target.read_text().replace("updated:", f"  - note/{n}\nupdated:", 1).rstrip()
-                                  + f"\n- {fact.strip()}\n")
+                cite(target, n, f"- {fact.strip()}")
             else:
                 page(slug, slug, "topic", [meta["cwd"].strip('"')] if local else "global", [f"note/{n}"],
                      f"- {fact.strip()}")
@@ -66,8 +104,10 @@ if prompt.startswith("You are running a serial merge pass"):
             continue
         target = pages / (n.split("--")[0] + ".md")
         if target.exists():
-            target.write_text(target.read_text().rstrip() + f"\n- merged {n}\n")
+            cite(target, n, f"- merged {n}")
         note.unlink()
+    if os.environ.get("FAKE_OMP_FOLD_FAILURE") == "nonzero":
+        sys.exit(1)
 elif prompt.startswith("You are compiling"):
     parallel = "Other batches run at the same time" in prompt
     projects = re.findall(r"^- `([^`]+)` → `([^`]+)` \(memory `([^`]+)`\)", prompt, re.M)
@@ -95,15 +135,39 @@ elif prompt.startswith("You are compiling"):
         txt = (pages / "user-profile.md").read_text().replace("tags: [test]", "tags: [core]")
         (pages / "user-profile.md").write_text(txt)
 elif "wiki \"dream\"" in prompt:
+    failure = os.environ.get("FAKE_OMP_DREAM_FAILURE")
+    if failure in ("nonzero", "protected"):
+        (pages / "user-profile.md").unlink()
+    if failure == "unversioned":
+        (pages / "local-only.md").unlink()
+    if failure in ("unreported-delete", "reported-delete"):
+        (pages / "duplicate.md").unlink()
+    if failure == "nonzero":
+        sys.exit(1)
+    if failure == "missing":
+        sys.exit(0)
     report = re.search(r"report at `([^`]+)`", prompt).group(1)
     report_json = re.search(r"JSON twin at `([^`]+)`", prompt).group(1)
     Path(report).write_text("# Dream\n\nNothing durable.\n")
-    Path(report_json).write_text(json.dumps({"summary": {"sessionsRead": 0}}))
+    data = {"summary": {"sessionsRead": 0}}
+    if failure == "unreported-delete":
+        data = {}
+    if failure == "reported-delete":
+        data["pageMerges"] = {"duplicate": "dream-note"}
+    Path(report_json).write_text("not JSON" if failure == "malformed" else json.dumps(data))
+    if failure == "unversioned":
+        sys.exit(0)
     listed = re.findall(r"^### (\S+)$", prompt, re.M)  # the projects in the manifest
     if os.environ.get("FAKE_OMP_BOOTSTRAP"):
         for cwd_ in listed:
             sessions = re.findall(r"`([^`]+\.jsonl)`", prompt)
             page("hub-" + Path(cwd_).name, Path(cwd_).name, "project", [cwd_], sessions, f"Hub from {len(sessions)} sessions.")
     else:
-        page("dream-note", "Dream note", "topic", "global", [], "From the dream. [[user-profile]]")
+        target = pages / "dream-note.md"
+        if target.exists():
+            target.write_text(target.read_text() + "Updated in the dream.\n")
+        else:
+            page("dream-note", "Dream note", "topic", "global", [], "From the dream. [[user-profile]]")
+        if failure == "structural":
+            target.write_text(target.read_text() + "[[new-dangling-link]]\n")
 print("fake omp done")

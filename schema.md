@@ -47,6 +47,7 @@ updated: YYYY-MM-DD
     - /Users/me/Development/ops
   ```
   Machines, the user themself, and tools or rules used across projects are `global`. A project hub's scope is its own directory.
+- `hub-for` is written by the importer on canonical project hubs. It lists their project directories and keeps the hub selection stable if other project names collide. Do not add or remove this field manually.
 - `tags` is a short inline list. `core` marks the few `feedback` and `user` pages (12 at most across the wiki) that every session should load.
 - `sources` lists every raw source the page was compiled from. Memory files are written relative to `~/.claude/projects` (`<slug>/memory/<file>.md`); sessions are written as absolute paths. Never remove an existing entry.
 - `updated` is the date of the last real content change.

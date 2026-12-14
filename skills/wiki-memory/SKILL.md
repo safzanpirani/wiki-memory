@@ -23,7 +23,7 @@ After it finishes:
 
 1. Run `wiki doctor` and act on every `fix:` line the user wants.
 2. Tell the user to start a new session. Hooks load when an agent starts, so the session you are in does not have the memory yet.
-3. Offer the first pages. Both commands below call a model and cost money, so show the dry run and wait for a yes:
+3. Offer the first pages. Show the dry run and wait for a yes before running without `--dry-run`, which calls a model:
    - `wiki import --all --dry-run` when the user has Claude Code memory files. It prints the plan and a cost estimate.
    - `wiki bootstrap --dry-run` when they have none. It builds first pages from recent session history.
 4. Offer `wiki install schedule`, which folds saved notes into pages every night.
@@ -35,7 +35,7 @@ After it finishes:
 Before you say you do not know something:
 
 ```sh
-wiki search <terms>            # ranked literal search; add --cwd PATH to stay in one project
+wiki search <terms>            # ranked by words (and meaning, with dejavu); --cwd PATH stays in one project, --read prints the top page
 wiki read <slug>...            # print pages; follow [[slug]] links
 wiki backlinks <slug>          # pages that link to a page
 wiki context --cwd <repo>      # what a session in another repo would load
@@ -50,12 +50,16 @@ Pages state what was true on their `updated` date. When a page names a file, a f
 Save a fact as soon as you learn it:
 
 ```sh
-wiki note --type user|feedback|project|reference --title "<short title>" --body "<the fact>"
+wiki note --type user|feedback|project|reference --title '<short title>' <<'EOF'
+<the fact>
+EOF
 ```
+
+Pass the body through a quoted heredoc: inside double quotes the shell runs backtick spans and $(...) before wiki sees the text.
 
 - `user` is who the user is. `feedback` is how they want agents to work. `project` is ongoing work and decisions that code and git history do not show. `reference` is where something lives.
 - Write one fact per note, with absolute dates and exact hosts, paths and commands, so a reader without this conversation understands it.
-- Add `--page <slug>` when you know the page. The text lands on that page at once, word for word. Without it the note waits in the inbox for the next fold.
+- Add `--page <slug>` when you know the page. The note waits in the inbox if the page has uncommitted edits, a pass holds the lock or the host only saves notes.
 - Add `--cwd PATH` when the fact belongs to another project.
 - Add `--gated "<trigger sentence>"` for business-sensitive facts. A gated note never loads into a session.
 - Do not save secrets, what the repository already records, or what matters only in this conversation.
@@ -74,6 +78,6 @@ wiki note --type user|feedback|project|reference --title "<short title>" --body 
 | Share between machines | `wiki sync` |
 | Settings | `wiki config` |
 
-Every command takes `--json`. `wiki --help` lists every flag.
+Use `wiki <command> --help` for flags.
 
-Model passes (`import`, `bootstrap`, `fold`, `dream`, `nightly`) run a headless agent in a sandbox and spend the user's quota. Run one only when the user asks for it, and never two at once: the second exits 4 because the first holds the lock. Exit code 5 means a provider limit stopped the run. Rerun the same command after the time it prints.
+`import`, `bootstrap`, `fold`, `dream`, `nightly`, `notes-audit --judge` and `recall-eval` can spend the user's model quota. Run them only on request. Exit 4 means a lock is held. Exit 5 means a provider limit stopped the run. Retry after the time it prints.

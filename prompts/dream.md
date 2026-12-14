@@ -10,7 +10,7 @@ Your working directory is `{{WORK}}`. `wiki/` is a working copy of the wiki: `wi
 
 - **Apply directly:** pages in `wiki/pages/`, created, edited or (for duplicates) merged.
 - **Write:** the report at `{{REPORT}}` and its JSON twin at `{{REPORT_JSON}}`.
-- **Everything else is read-only.** Read-only checks of live state are fine (`ssh <host> '<read cmd>'`, `git log`, `--help`, file reads). Never restart, deploy, push, install, delete, spend money or GPU, or send anything over `tg`, Slack, email or social media. Do not spawn subagents. Never edit `AGENTS.md`, `CLAUDE.md`, skills, repo docs or `~/.claude/projects`; changes to those go in the report as proposals.
+- **Everything else is read-only.** Read-only checks of live state are fine (`ssh <host> '<read cmd>'`, `git log`, `--help`, file reads). Never restart, deploy, push, install, delete, spend money or GPU, or send messages. Do not spawn subagents. Never edit `AGENTS.md`, `CLAUDE.md`, skills, repo docs or `~/.claude/projects`; changes to those go in the report as proposals.
 
 # Schema
 
@@ -33,6 +33,7 @@ Your working directory is `{{WORK}}`. `wiki/` is a working copy of the wiki: `wi
    - **instruction friction:** the same mistake, tool misuse or user correction in two or more sessions, or a rule in a global instructions file (`~/.claude/CLAUDE.md`, `AGENTS.md`), a repo `AGENTS.md` or a skill that was ignored, wrong or contradicted.
 3. Before writing, search the wiki (`grep -ril '<term>' wiki/pages`, then read the hits). Update the page that covers the subject instead of adding a near-duplicate. When you can, verify host, port, version and "pending" claims with one cheap read-only check. Otherwise write the claim with its date and source.
 4. Ingest: edit or create pages following the schema. Add each session you used to the `sources` of the pages it changed. Facts about a project go on its hub or its topic pages; cross-project facts about the user, their machines or their tools go on global pages. Keep pages under about 6,000 characters and link them with `[[slug]]`.
+   Never thin existing pages when editing or merging them: every path, command, version, number, date, id and name a page holds must remain on some page. When a newer session proves an old detail wrong, replace it and list the retired detail in `superseded.json` in your working directory as `{"pages/<slug>": ["detail", …]}`, or `_check` will reject the dream.
 
 # Rules
 
@@ -50,6 +51,7 @@ Write `{{REPORT}}` in Markdown that reads well on a phone, with the outcome firs
 
 1. **Summary**: sessions read and skipped; pages added, updated and merged.
 2. **Wiki changes**: one line each, giving the page, what changed, why, and the source session path.
+   For every duplicate page removed, identify both the removed slug and the surviving slug that kept its facts and all of its sources.
 3. **Proposed instruction and skill edits**: for each one, the target file, the problem with its evidence (session paths, how often it happened), and the exact replacement or added text. Choose the smallest change that fixes it, and prefer removing a contradiction to adding a rule.
 4. **Needs the user**: proposed deletions, conflicting facts you could not settle, and questions.
 5. **Skipped**: sessions you did not read, and why.
@@ -62,10 +64,12 @@ Then write the same content as JSON to `{{REPORT_JSON}}`. It must parse with `py
 {
   "summary": {"sessionsRead": 0, "sessionsSkipped": 0, "added": 0, "updated": 0, "merged": 0},
   "wikiChanges": [{"page": "<slug>", "action": "added|updated|merged", "why": "...", "session": "<session path>"}],
+  "pageMerges": {"<removed slug>": "<surviving slug>"},
   "proposals": [{"id": "P1", "target": "<absolute file path>", "problem": "...", "evidence": ["<session path>"], "change": "<exact replacement or added text>"}],
   "needsUser": [{"id": "Q1", "question": "..."}],
   "skipped": [{"session": "<path>", "reason": "..."}]
 }
 ```
+Use an empty `pageMerges` object if no page was removed. A deletion not listed there will reject the entire dream.
 
 Finally run `{{CHECK}}` and fix what it reports, until it prints `ok`.

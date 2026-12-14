@@ -3,16 +3,25 @@
 
 Read (no model):
   wiki context [--cwd PATH] [--budget-chars N] [--instructions]   the block a session loads at start
-  wiki search <terms>... [--cwd PATH] [--gated]   ranked literal search (gated pages only with --gated)
+  wiki search <terms>... [--cwd PATH] [--gated] [--no-semantic] [--read [N]]   ranked search: words, fused
+            with dejavu meaning search when dejavu is on PATH (--no-semantic for words only; --gated searches
+            gated pages, by words only); --read N also prints the top N non-gated pages (put it after the terms)
   wiki read <slug>...  |  wiki index [--cwd PATH]  |  wiki backlinks <slug>  |  wiki log [-n N]
+            (a slug or its address, wiki://<slug>)
   wiki status  |  wiki doctor  |  wiki lint [--fix]  |  wiki verify [--project CWD]
   wiki graph [-o FILE] [--cwd PATH] [--anon] [--open]   the pages and their links as one HTML page
+  wiki pending [--project CWD]                 open work from pages and notes: needs you / agent can do / blocked
+  wiki notes-audit [--since DATE] [--top N] [--judge [N]]   every note ever added: folded, thin, dropped (git only)
+  wiki recall-eval [-n N] [--no-dejavu]        how often context and each search arm surface the page a folded
+                                               note landed on (model-written questions, cached in the state dir)
+  wiki serve [--port N]                        browse the wiki in a web browser (read-only, localhost)
 
 Write (no model):
   wiki note --type user|feedback|project|reference --title T [--body TEXT] [--cwd PATH]
             [--page SLUG | --gated TRIGGER]    save one fact: to inbox/ for the next fold, or with
                                                --page straight onto a page, verbatim
   wiki notes [--cwd PATH | --all]              notes not folded yet
+  wiki pending --mark-done ID --why TEXT       close an open item with a note the next fold acts on
   wiki sync                                    commit notes, pull --rebase, push (a wiki shared by machines)
   wiki history <slug>  |  wiki diff [ref]  |  wiki undo <ref> [--dry-run]
 
@@ -29,14 +38,14 @@ Setup:
   wiki init                                    create the data repo
   wiki install [bin|claude-code|codex|droid|opencode|pi|omp|agy|skill|schedule ...] [--remove] [--dry-run]
                [--no-instructions] [--at HH:MM]   no target: bin, every agent found here and the skill
-  wiki hook droid|codex|agy|text               the memory block in one agent's hook format (hooks run it)
+  wiki hook claude|droid|codex|agy|text        the memory block in one agent's hook format (hooks run it)
   wiki config [set KEY VALUE | unset KEY]      settings, their values and where each comes from
   wiki bootstrap [--dry-run] [--days N] [--project CWD]   (model) first pages from session history
 
 Settings are WIKI_* environment variables, or the same lines in ~/.config/wiki-memory/env:
-WIKI_HOME, WIKI_STATE, WIKI_PROJECTS, WIKI_RUNNER (claude, codex, omp), WIKI_RUNNER_CMD, WIKI_MODEL,
-WIKI_SANDBOX=0, WIKI_NOTES_ONLY=1, WIKI_EXCLUDE, WIKI_GLOBAL_DIRS, WIKI_UMBRELLA, WIKI_BATCH_CHARS,
-WIKI_MAX_TIME. See README.md.
+WIKI_HOME, WIKI_STATE, WIKI_PROJECTS, WIKI_RUNNER (claude, codex, omp), WIKI_RUNNER_CMD, WIKI_MODEL
+(one model, or a comma-separated fallback chain), WIKI_SANDBOX=0, WIKI_NOTES_ONLY=1, WIKI_EXCLUDE,
+WIKI_GLOBAL_DIRS, WIKI_UMBRELLA, WIKI_BATCH_CHARS, WIKI_MAX_TIME. See README.md.
 
 Every verb takes --json. Exit codes: 0 ok, 1 failed, 2 usage, 3 lint issues or undo conflicts left,
 4 another run holds the lock, 5 stopped on a provider quota or rate limit (running batches finish, no
@@ -48,6 +57,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import enum
 import fcntl
 import hashlib
 import json
@@ -58,8 +68,10 @@ import shlex
 import shutil
 import socket
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -108,6 +120,8 @@ WIKI = _path("WIKI_HOME", HOME / ".local/share/wiki-memory/wiki")
 STATE = _path("WIKI_STATE", HOME / ".local/share/wiki-memory/state")
 PROJECTS = _path("WIKI_PROJECTS", HOME / ".claude/projects")
 OMP_SESSIONS = _path("WIKI_OMP_SESSIONS", HOME / ".omp/agent/sessions")
+DROID_SESSIONS = _path("WIKI_DROID_SESSIONS", HOME / ".factory/sessions")
+CODEX_SESSIONS = _path("WIKI_CODEX_SESSIONS", HOME / ".codex/sessions")
 EXCLUDE_FILE = _path("WIKI_EXCLUDE", CONFIG / "exclude.txt")
 # The headless agent that does the model passes: claude (`claude -p`), codex (`codex exec`), omp (`omp -p`),
 # or WIKI_RUNNER_CMD, a command line with {prompt}, {cwd} and {model} placeholders.
@@ -115,9 +129,17 @@ RUNNER_BINS = ("claude", "codex", "omp")
 RUNNER_CMD = shlex.split(os.environ.get("WIKI_RUNNER_CMD", ""))
 RUNNER = os.environ.get("WIKI_RUNNER") or ("custom" if RUNNER_CMD else
                                            next((r for r in RUNNER_BINS if shutil.which(r)), ""))
+
+
+def _models(value: str) -> list[str]:
+    """One model, or a fallback chain separated by commas; empty means the runner's own default."""
+    return [m.strip() for m in value.split(",") if m.strip()] or [""]
+
+
 MODEL = os.environ.get("WIKI_MODEL", "")  # empty: the runner's own default
-# One model per kind of pass; each falls back to WIKI_MODEL.
-PASS_MODEL = {k: os.environ.get(f"WIKI_{k.upper()}_MODEL") or MODEL for k in ("import", "fold", "dream")}
+# One model (or chain) per kind of pass; each falls back to WIKI_MODEL. A run that fails on the provider
+# (auth, plan or rate limit, overload) goes to the next model in the chain.
+PASS_MODELS = {k: _models(os.environ.get(f"WIKI_{k.upper()}_MODEL") or MODEL) for k in ("import", "fold", "dream")}
 NIGHTLY_STEPS = ("sync", "refresh", "dream", "fold")  # the order they run in; a second sync closes the pass
 NIGHTLY = [x.strip() for x in os.environ.get("WIKI_NIGHTLY", "sync,refresh,fold").split(",") if x.strip()]
 THINKING = os.environ.get("WIKI_THINKING", "high")  # omp only
@@ -125,13 +147,14 @@ MAX_TIME = os.environ.get("WIKI_MAX_TIME", "50m")
 DREAM_MAX_TIME = os.environ.get("WIKI_DREAM_MAX_TIME", "60m")
 BATCH_CHARS = int(os.environ.get("WIKI_BATCH_CHARS", "220000"))
 PAGES, INBOX = WIKI / "pages", WIKI / "inbox"
+PAGE_REDIRECTS = "page-redirects.json"
 SELF = f"python3 {CODE / 'wiki.py'}"
 RUN_LABEL = RUNNER + (f"/{MODEL}" if MODEL else "")
 
 KINDS = ("user", "feedback", "machine", "project", "tool", "topic")
 HEADINGS = {"user": "User", "feedback": "Feedback", "machine": "Machines", "project": "Projects",
             "tool": "Tools", "topic": "Topics"}
-ORDER = ("title", "summary", "kind", "scope", "tags", "sources", "updated", "gated")
+ORDER = ("title", "summary", "kind", "scope", "hub-for", "tags", "sources", "updated", "gated")
 REQUIRED = ("title", "summary", "kind", "scope", "updated")
 OVERSIZE = 8000
 SUMMARY_MAX = 200
@@ -261,10 +284,27 @@ def norm_source(s: str) -> str:
 # ---- pages -------------------------------------------------------------------------------------
 
 class Page:
-    def __init__(self, path: Path, text: Optional[str] = None):
+    def __init__(self, path: Path, text: Optional[str] = None, parsed: Optional[tuple[dict, list[str]]] = None):
+        """`parsed` is (meta, errors) from the page cache: the file is then read only if text or body is used."""
         self.path, self.slug = path, path.stem
-        self.text = path.read_text(errors="replace") if text is None else text
-        self.meta, self.body, self.errors = parse_frontmatter(self.text)
+        self._text, self._body = text, None
+        if parsed is None:
+            self.meta, self._body, self.errors = parse_frontmatter(self.text)
+        else:
+            self.meta, self.errors = parsed
+
+    @property
+    def text(self) -> str:
+        if self._text is None:
+            self._text = self.path.read_text(errors="replace")
+        return self._text
+
+    @property
+    def body(self) -> str:
+        if self._body is None:
+            m = FM.match(self.text)
+            self._body = self.text[m.end():] if m else self.text
+        return self._body
 
     title = property(lambda s: str(s.meta.get("title") or s.slug))
     summary = property(lambda s: " ".join(str(s.meta.get("summary") or "").split()))
@@ -273,6 +313,7 @@ class Page:
     sources = property(lambda s: [norm_source(x) for x in as_list(s.meta.get("sources"))])
     gated = property(lambda s: str(s.meta.get("gated") or "").strip() if not isinstance(s.meta.get("gated"), list)
                      else " ".join(s.meta.get("gated")).strip())
+    hub_for = property(lambda s: as_list(s.meta.get("hub-for")))
 
     @property
     def scope(self):
@@ -292,14 +333,65 @@ class Page:
         return f"- [[{self.slug}]] — {self.summary or '(no summary)'}"
 
 
+WIKI_SCHEME = "wiki://"
+
+
 def link_target(t: str) -> str:
+    """A slug from a slug, a `<slug>.md` name or a `wiki://<slug>` address."""
     t = t.strip()
+    if t.startswith(WIKI_SCHEME):
+        t = t[len(WIKI_SCHEME):].split("#")[0].strip("/")
     return t[:-3] if t.endswith(".md") else t
 
 
+def address(slug: str) -> str:
+    return WIKI_SCHEME + slug
+
+
+PAGE_CACHE_VERSION = 1
+
+
 def load_pages(root: Optional[Path] = None) -> dict[str, Page]:
+    """Every page under root. For the live wiki, parsed frontmatter is cached in WIKI/.git/page-cache.json,
+    keyed on each file's mtime, ctime and size, so an unchanged page is neither read nor parsed. The cache
+    lives inside .git because the sandbox denies model runs writes there (a forged cache could ungate a
+    page) and git never stages it."""
     root = root or PAGES
-    return {p.stem: Page(p) for p in sorted(root.glob("*.md"))} if root.exists() else {}
+    if not root.exists():
+        return {}
+    files = sorted(root.glob("*.md"))
+    if root != PAGES or not (WIKI / ".git").is_dir():
+        return {p.stem: Page(p) for p in files}
+    cache_file = WIKI / ".git/page-cache.json"
+    old = {}
+    try:
+        data = json.loads(cache_file.read_text())
+        if data["version"] == PAGE_CACHE_VERSION and data["root"] == str(root) and isinstance(data["pages"], dict):
+            old = data["pages"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    pages, new = {}, {}
+    for p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue  # deleted since the glob
+        sig = [st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+        hit = old.get(p.name)
+        if isinstance(hit, dict) and hit.get("sig") == sig:
+            page = Page(p, parsed=(hit["meta"], hit["errors"]))
+        else:
+            page = Page(p)
+        pages[p.stem] = page
+        new[p.name] = {"sig": sig, "meta": page.meta, "errors": page.errors}
+    if new != old:
+        tmp = WIKI / f".git/page-cache.json.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(json.dumps({"version": PAGE_CACHE_VERSION, "root": str(root), "pages": new}))
+            os.replace(tmp, cache_file)
+        except OSError:
+            tmp.unlink(missing_ok=True)  # sandboxed or read-only: the cache is an optimization
+    return pages
 
 
 def normalized_text(page: Page) -> str:
@@ -357,8 +449,8 @@ def render_index(pages: dict[str, Page]) -> str:
     return "\n".join(lines)
 
 
-def write_index() -> bool:
-    text = render_index(load_pages())
+def write_index(pages: Optional[dict[str, Page]] = None) -> bool:
+    text = render_index(load_pages() if pages is None else pages)
     f = WIKI / "index.md"
     if f.exists() and f.read_text() == text:
         return False
@@ -380,6 +472,25 @@ def in_scope(p: Page, cwd: Optional[str]) -> bool:
     return any(path_related(s, cwd) for s in p.scope)
 
 
+def project_page_scopes(pages: dict[str, Page]) -> dict[str, list[Page]]:
+    by_scope = {}
+    for p in pages.values():
+        scope = p.scope
+        if p.kind == "project" and not p.gated and isinstance(scope, list):
+            for s in dict.fromkeys(scope):
+                by_scope.setdefault(s, []).append(p)
+    return by_scope
+
+
+def persisted_hubs(by_scope: dict[str, list[Page]]) -> dict[str, str]:
+    """The importer's scope-to-slug choice follows the hub page through Git and export."""
+    known = {}
+    for scope, pages in by_scope.items():
+        if slug := min((p.slug for p in pages if scope in p.hub_for), default=None):
+            known[scope] = slug
+    return known
+
+
 def hubs_for(pages: dict[str, Page], cwd: str) -> list[Page]:
     """Project hubs for cwd, best first: exact scope match, then the nearest enclosing project, then
     sub-projects (shallowest first). A sub-project never outranks a project that encloses cwd."""
@@ -390,14 +501,22 @@ def hubs_for(pages: dict[str, Page], cwd: str) -> list[Page]:
             return (1, -len(s))  # enclosing: the deepest (nearest) first
         return (2, len(s))  # a sub-project of cwd
 
-    ranked = []
-    for p in pages.values():
-        if p.kind != "project" or p.gated or not isinstance(p.scope, list):
+    by_scope = project_page_scopes(pages)
+    canonical = hub_slugs(list(by_scope), persisted_hubs(by_scope))
+    ranked = {}
+    for scope, candidates in by_scope.items():
+        if not path_related(scope, cwd):
             continue
-        best = min((rank(s) for s in p.scope if path_related(s, cwd)), default=None)
-        if best is not None:
-            ranked.append((best, p.slug, p))
-    return [p for *_, p in sorted(ranked)]
+        for p in candidates:
+            key = (*rank(scope), p.slug != canonical[scope], p.slug)
+            if p.slug not in ranked or key < ranked[p.slug]:
+                ranked[p.slug] = key
+    return [pages[s] for s in sorted(ranked, key=ranked.__getitem__)]
+
+
+def here() -> str:
+    """The directory the CLI acts for: WIKI_CWD (the hosted API sets it to its client's directory), else ours."""
+    return os.environ.get("WIKI_CWD") or os.getcwd()
 
 
 def resolve_cwd(path: Optional[str]) -> Optional[str]:
@@ -406,9 +525,9 @@ def resolve_cwd(path: Optional[str]) -> Optional[str]:
     return str(Path(os.path.expanduser(path)).resolve()).rstrip("/") or "/"
 
 
-def scoped_index(pages: dict[str, Page], cwd: str) -> list[tuple[str, list[str]]]:
+def scoped_index(pages: dict[str, Page], cwd: str, hubs: Optional[list[Page]] = None) -> list[tuple[str, list[str]]]:
     ps = sorted(pages.values(), key=lambda p: p.slug)
-    hub_slugs = [h.slug for h in hubs_for(pages, cwd)]
+    hub_slugs = [h.slug for h in (hubs_for(pages, cwd) if hubs is None else hubs)]
     local = [p for p in ps if not p.gated and isinstance(p.scope, list) and in_scope(p, cwd)]
     local.sort(key=lambda p: (p.slug not in hub_slugs, hub_slugs.index(p.slug) if p.slug in hub_slugs else 0,
                               KINDS.index(p.kind) if p.kind in KINDS else 9, p.slug))
@@ -432,14 +551,19 @@ def build_context(cwd: str, budget: int) -> dict:
             f"Agent wiki at `{WIKI}` (pages/<slug>.md, one topic per page). This block holds the scoped "
             "index plus the project hub and core pages. Open more with `wiki read <slug>`; find with "
             "`wiki search <terms> --cwd .`. Gated pages: read only when the task matches the trigger.")
-    sections = scoped_index(pages, cwd)
+    hub = hubs[0] if hubs else None
+    hub_link = f"Project hub: [[{hub.slug}]]" if hub else ""
+    if hub and len(head) + len(hub_link) + 3 > budget >= len(hub_link) + 1:
+        return {"cwd": cwd, "budget": budget, "chars": len(hub_link) + 1, "hubs": [h.slug for h in hubs],
+                "pagesIncluded": [], "truncated": [], "headerCut": True, "text": hub_link + "\n"}
+    if hub and len(head) + len(hub_link) + 3 <= budget:
+        head += "\n\n" + hub_link
+    sections = scoped_index(pages, cwd, hubs)
     bodies = []
-    seen = set()
+    seen = {hub.slug} if hub else set()
     core = [p for p in pages.values() if not p.gated and "core" in p.tags and in_scope(p, cwd)]
     users = [p for p in pages.values() if not p.gated and p.kind == "user" and in_scope(p, cwd)]
-    # Core rules first (they apply to every session), then the hub (truncated if it must be), then user pages.
-    for p in [*sorted(core, key=lambda p: (p.kind != "user", p.slug)), *hubs[:1],
-              *sorted(users, key=lambda p: p.slug)]:
+    for p in [*sorted(core, key=lambda p: (p.kind != "user", p.slug)), *sorted(users, key=lambda p: p.slug)]:
         if p.slug not in seen:
             seen.add(p.slug)
             bodies.append(p)
@@ -460,9 +584,24 @@ def build_context(cwd: str, budget: int) -> dict:
                 have.append(line)
                 used += cost
 
+    included, truncated, page_texts = [], [], []
+    if hub and (body := hub.body.strip()):
+        room = min(budget // 4, budget - used - 40)
+        heading = f"### [[{hub.slug}]] — {hub.title}\n\n"
+        suffix = f"\n… (truncated; `wiki read {hub.slug}`)\n"
+        if len(heading) + len(body) + 1 <= room:
+            page_texts.append(heading + body + "\n")
+        elif (body_room := room - len(heading) - len(suffix)) >= 80:
+            cut = body[:body_room].rstrip()
+            cut = cut.rpartition("\n")[0].rstrip() or cut
+            page_texts.append(heading + cut + suffix)
+            truncated.append(hub.slug)
+        if page_texts:
+            included.append(hub.slug)
+            used += len(page_texts[0]) + 1
+    reserved = len(page_texts)
     take_lines(index_cap)
-    included, truncated = [], []
-    page_texts = []
+    # The reserved hub head stays even when the index and core pages fill the rest.
     for p in bodies:
         block = page_block(p)
         room = budget - used - 40
@@ -470,12 +609,6 @@ def build_context(cwd: str, budget: int) -> dict:
             page_texts.append(block)
             used += len(block) + 1
             included.append(p.slug)
-        elif p in hubs[:1] and room > 600:  # the hub matters most: keep its head
-            cut = block[:room - 80].rsplit("\n", 1)[0]
-            page_texts.append(cut + f"\n… (truncated; `wiki read {p.slug}`)\n")
-            used += len(page_texts[-1]) + 1
-            included.append(p.slug)
-            truncated.append(p.slug)
     take_lines(budget - 120)  # leftover budget goes back to the index
 
     def assemble() -> str:
@@ -497,11 +630,9 @@ def build_context(cwd: str, budget: int) -> dict:
         many = next((have for _, have, _ in reversed(kept) if len(have) > 1), None)
         if many:
             many.pop()
-        elif page_texts:
+        elif len(page_texts) > reserved:
             page_texts.pop()
-            slug = included.pop()
-            if slug in truncated:
-                truncated.remove(slug)
+            included.pop()
         elif any(have for _, have, _ in kept):
             next(have for _, have, _ in reversed(kept) if have).pop()
         elif kept:
@@ -521,27 +652,89 @@ NOTE_PREFIX = "_agent--"
 NOTE_TYPES = ("user", "feedback", "project", "reference")
 
 
-def model_host_check() -> None:
-    """Model passes rewrite pages, so one host runs them. On every other host that shares the wiki set
-    WIKI_NOTES_ONLY=1: it then only adds notes and syncs, and two hosts never edit the same page."""
-    if os.environ.get("WIKI_NOTES_ONLY") == "1":
-        raise Usage("WIKI_NOTES_ONLY=1: this host only adds notes (`wiki note`) and syncs (`wiki sync`); "
-                    "run import, dream and fold on the host that owns the pages")
+def writer_host() -> bool:
+    """Pages are rewritten on one host only, so two hosts that share the wiki never edit the same page.
+    Every other host sets WIKI_NOTES_ONLY=1: it then only adds notes and syncs."""
+    return os.environ.get("WIKI_NOTES_ONLY") != "1"
 
 
-def pending_notes() -> list[dict]:
-    """Agent notes waiting in inbox/ for `wiki fold`, newest first."""
-    notes = []
-    for f in INBOX.glob(f"{NOTE_PREFIX}*.md") if INBOX.exists() else ():
+def require_writer(operation: str) -> None:
+    if not writer_host():
+        raise Usage(f"WIKI_NOTES_ONLY=1: {operation} changes pages; this host only adds notes (`wiki note`) "
+                    "and syncs (`wiki sync`). Run it on the host that owns the pages")
+
+
+class NoteKind(str, enum.Enum):
+    """What an inbox note is. read_note decides it once, from the file name, the first line and the
+    frontmatter; everything that treats notes differently branches on it."""
+    PLAIN = "plain"        # `wiki note`
+    PAGE = "page"          # `wiki note --page` that had to wait: `page: <slug>` names its page
+    DONE = "done"          # `wiki pending --mark-done`: `pending-done: <id>` closes an open item
+    CONFLICT = "conflict"  # a page version integrate could not take (CONFLICT_HEAD); named for its page
+    TARGET = "target"      # an import run's facts for another page: `<target-slug>--<batch>.md`
+
+
+CONFLICT_HEAD = "<!-- conflict: batch "
+
+
+def note_kind(name: str, text: str, meta: dict, body: str) -> NoteKind:
+    """Classify a note by its file name, conflict header and frontmatter or done marker."""
+    if text.startswith(CONFLICT_HEAD):
+        return NoteKind.CONFLICT
+    if not name.startswith(NOTE_PREFIX):
+        return NoteKind.TARGET
+    if meta.get("page") not in (None, ""):
+        return NoteKind.PAGE
+    return NoteKind.DONE if note_done_id(body) else NoteKind.PLAIN
+
+
+def note_done_id(body: str) -> Optional[str]:
+    """The item a done note closes: the id on its last line, `pending-done: <id>` (as `--mark-done` writes it).
+    A marker with more text after it closes nothing."""
+    m = PEND_DONE.fullmatch(body.strip().rsplit("\n", 1)[-1])
+    return m.group(1) if m else None
+
+
+def note_gate_of(meta: dict) -> Optional[str]:
+    """The trigger in a note's frontmatter, None for an open note."""
+    return " ".join(str(meta.get("gated") or "").split()) or None
+
+
+def note_gate(f: Path) -> Optional[str]:
+    """The trigger of an inbox note as the file says now. A note that cannot be read counts as gated."""
+    try:
+        meta, _, _ = parse_frontmatter(f.read_text(errors="replace"))
+    except OSError:
+        return "unreadable"
+    return note_gate_of(meta)
+
+
+def read_note(f: Path, text: Optional[str] = None) -> Optional[dict]:
+    """One inbox note with its kind; None if a fold removed it after the listing."""
+    if text is None:
         try:
             text = f.read_text(errors="replace")
-        except OSError:  # a fold removed it between the listing and the read
+        except OSError:
+            return None
+    meta, verbatim, _ = parse_frontmatter(text)
+    body = verbatim.strip()
+    kind = note_kind(f.name, text, meta, body)
+    return {"file": f.name, "kind": kind, "title": str(meta.get("title") or f.stem),
+            "type": str(meta.get("type") or ""), "cwd": str(meta.get("cwd") or ""), "host": str(meta.get("host") or ""),
+            "created": str(meta.get("created") or ""), "gated": note_gate_of(meta), "page": meta.get("page"), "body": body,
+            "verbatim": verbatim.strip("\r\n")}
+
+
+def pending_notes(*, read_text=None) -> list[dict]:
+    """Agent notes waiting in inbox/ for `wiki fold`, newest first."""
+    notes = []
+    for f in INBOX.glob(f"{NOTE_PREFIX}*.md"):
+        try:
+            n = read_note(f, read_text(f) if read_text is not None else None)
+        except OSError:
             continue
-        meta, body, _ = parse_frontmatter(text)
-        notes.append({"file": f.name, "title": str(meta.get("title") or f.stem), "type": str(meta.get("type") or ""),
-                      "cwd": str(meta.get("cwd") or ""), "host": str(meta.get("host") or ""),
-                      "created": str(meta.get("created") or ""),
-                      "gated": " ".join(str(meta.get("gated") or "").split()) or None, "body": body.strip()})
+        if n:
+            notes.append(n)
 
     def when(n: dict) -> float:  # hosts write their own UTC offsets, so compare instants, not strings
         try:
@@ -552,31 +745,33 @@ def pending_notes() -> list[dict]:
     return notes
 
 
-def note_gate(path: Path) -> Optional[str]:
-    """The trigger of an inbox note, None for an open one. A note that cannot be read counts as gated."""
-    try:
-        meta, _, _ = parse_frontmatter(path.read_text(errors="replace"))
-    except OSError:
-        return "unreadable"
-    return " ".join(str(meta.get("gated") or "").split()) or None
-
-
-def fold_gated_notes() -> list[str]:
+def fold_gated_notes(selected: Optional[set[str]]) -> list[str]:
     """Gated agent notes go into gated pages verbatim, without any model seeing them: one page of
     notes per trigger (`gated-notes-<trigger>-<hash>`), apart from the verbatim copies of gated memory
     files, which a refresh rewrites whole. Returns the note files folded."""
-    done = []
+    ready = []
     for n in reversed(pending_notes()):
-        if not n["gated"]:
+        if not n["gated"] or selected is not None and n["file"] not in selected:
             continue
         words = re.sub(r"[^a-z0-9]+", "-", n["gated"].lower()).strip("-").split("-")
         # the hash keeps two triggers that start alike on separate pages
         f = PAGES / ("-".join(["gated-notes", *words[:6], sha(n["gated"].lower())[:6]]) + ".md")
+        if not f.exists() or Page(f).gated.lower() == n["gated"].lower():
+            ready.append((n, f))
+    if ready:
+        slugs = {f.stem for _, f in ready}
+        tracked, dirty = promotion_page_state()
+        preflight_promoted_pages(slugs, slugs, {}, tracked, dirty)
+    checkpoint_notes([n["file"] for n, _ in ready], "checkpoint gated notes before fold")
+    writes, related = {}, {}
+    for n, f in ready:
         src = f"note/{n['file']}"
-        entry = f"\n## {n['title']} ({n['created'][:10]}, {n['host']}, {n['type']})\n\n{n['body']}\n"
-        if f.exists():
-            page = Page(f)
-            if page.gated.lower() != n["gated"].lower():  # not this trigger's page: the note waits
+        entry = f"\n## {n['title']} ({n['created'][:10]}, {n['host']}, {n['type']})\n\n{n['verbatim']}\n"
+        path = str(f.relative_to(WIKI))
+        related[n["file"]] = {path, f"inbox/{n['file']}"}
+        if path in writes or f.exists():
+            page = Page(f, writes[path].decode()) if path in writes else Page(f)
+            if src in page.sources:  # a previous write reached the page but did not remove the note
                 continue
             meta = dict(page.meta)
             meta["sources"] = list(dict.fromkeys([*page.sources, src]))
@@ -590,11 +785,15 @@ def fold_gated_notes() -> list[str]:
                     "sources": [src], "updated": today(), "gated": n["gated"]}
             text = (dump_frontmatter(meta) + "\nNotes agents saved with `wiki note --gated`, placed here by the "
                     "wiki CLI without any model reading them.\n" + entry)
-        tmp = WIKI / ".git" / f"page-{os.getpid()}-{os.urandom(3).hex()}.tmp"
-        tmp.write_text(text)
-        tmp.replace(f)  # the page is whole before its note goes
-        (INBOX / n["file"]).unlink(missing_ok=True)
-        done.append(n["file"])
+        writes[path] = text.encode()
+    applied, units, failures = promote_dependency_units(writes, {f"inbox/{n}" for n in related}, list(related.values()), {})
+    done = [n for n in related if f"inbox/{n}" in applied]
+    if done:
+        append_log("fold", "gated notes", [f"{len(done)} gated notes placed verbatim, no model"])
+        proofs = {n: {p: proof_digest(Page(WIKI / p)) for p in related[n] if p.startswith("pages/")} for n in done}
+        commit_paths("fold gated notes", sorted(applied), metadata=True, units=units, proofs=proofs)
+    if failures:
+        raise PromotionRejected("; ".join(f"{f['path']}: {f['reason']}" for f in failures))
     return done
 
 
@@ -701,6 +900,48 @@ class Locked(Exception):
     pass
 
 
+class StoreWrite:
+    """Held while the live store changes: a model pass integrating and committing its pages, an undo,
+    and every note landing in inbox/ (the hosted API's notes too). It is held for seconds, never for a
+    whole model run (that is Lock's job), so a note written during a dream waits for the dream's
+    integration or commit to end instead of landing in the middle of it. Blocking, and reentrant
+    within one process (the flock is taken once; threads queue on the RLock)."""
+    _rlock = threading.RLock()
+    _depth = 0
+    _fh = None
+
+    def __enter__(self):
+        StoreWrite._rlock.acquire()
+        try:
+            if StoreWrite._depth == 0:
+                STATE.mkdir(parents=True, exist_ok=True)
+                fh = open(STATE / "store-write.lock", "w")
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                StoreWrite._fh = fh
+            StoreWrite._depth += 1
+        except BaseException:
+            StoreWrite._rlock.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        StoreWrite._depth -= 1
+        if StoreWrite._depth == 0:
+            fcntl.flock(StoreWrite._fh, fcntl.LOCK_UN)
+            StoreWrite._fh.close()
+            StoreWrite._fh = None
+        StoreWrite._rlock.release()
+
+
+def store_write(fn):
+    """Run fn holding StoreWrite."""
+    def held(*args, **kwargs):
+        with StoreWrite():
+            return fn(*args, **kwargs)
+    held.__name__, held.__doc__ = fn.__name__, fn.__doc__
+    return held
+
+
 def append_log(op: str, title: str, lines: list[str]) -> None:
     with open(WIKI / "log.md", "a") as f:
         f.write(f"\n## [{today()}] {op} | {title}\n\n" + "".join(f"- {line}\n" for line in lines))
@@ -730,8 +971,10 @@ def redact_changed() -> list[str]:
     return flagged
 
 
+@store_write
 def commit(message: str) -> Optional[str]:
-    write_index()
+    owned = git("ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "pages").stdout.split("\0")
+    write_index(committed_index_pages(owned))
     flagged = redact_changed()
     if flagged:
         append_log("redact", message, [f"token-shaped text redacted in {f}" for f in flagged])
@@ -740,6 +983,109 @@ def commit(message: str) -> Optional[str]:
         return None
     git("commit", "-q", "-m", message)
     return git("rev-parse", "HEAD").stdout.strip()
+
+
+def tree_pages(ref: str = "HEAD") -> set[str]:
+    return {row.split("\t", 1)[1] for row in git("ls-tree", "-z", ref, "pages/").stdout.split("\0")
+            if row.startswith(("100644 blob ", "100755 blob ")) and row.endswith(".md")}
+
+
+def committed_markdown(directory: str, ref: str = "HEAD"):
+    entries = [row.split("\t", 1) for row in git("ls-tree", "-z", ref, f"{directory}/").stdout.split("\0")
+               if row.startswith(("100644 blob ", "100755 blob ")) and row.endswith(".md")]
+    data = subprocess.run(["git", "-C", str(WIKI), "cat-file", "--batch"],
+                          input="".join(f"{meta.split()[2]}\n" for meta, _ in entries).encode(),
+                          capture_output=True, check=True).stdout
+    offset = 0
+    for _, path in entries:
+        end = data.index(b"\n", offset)
+        fields = data[offset:end].split()
+        if len(fields) != 3 or fields[1] != b"blob":
+            raise PromotionRejected(f"cannot load committed document {path}")
+        offset = end + 1 + int(fields[2])
+        text = data[end + 1:offset].decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        yield WIKI / path, text
+        offset += 1
+
+
+def committed_pages(ref: str = "HEAD") -> dict[str, Page]:
+    return {f.stem: Page(f, text) for f, text in committed_markdown("pages", ref)}
+
+
+def closure_inbox_notes():
+    tracked = set()
+    for f, text in committed_markdown("inbox"):
+        tracked.add(f.name)
+        if f.name.startswith(NOTE_PREFIX):
+            yield read_note(f, text)
+    for n in pending_notes():
+        if n["file"] not in tracked:
+            yield n
+
+
+def committed_index_pages(paths: list[str]) -> dict[str, Page]:
+    """Project HEAD onto the explicitly owned page changes. Never read unrelated untracked files."""
+    owned = {p for p in paths if p.endswith(".md") and Path(p).parent == Path("pages")}
+    if git("rev-parse", "--verify", "--quiet", "HEAD", check=False).returncode == 0:
+        tracked = tree_pages()
+        changed = set(git("diff", "--name-only", "--no-renames", "-z", "HEAD", "--", "pages").stdout.split("\0"))
+    else:
+        tracked, changed = set(), set()
+    pages = {}
+    for path in sorted(tracked | owned):
+        f = WIKI / path
+        if path in owned or path not in changed:
+            if plain_file(f):
+                pages[f.stem] = Page(f)
+                continue
+            if path in owned:
+                continue  # an owned deletion
+        text = git_bytes("show", f"HEAD:{path}")
+        if text is not None:
+            pages[f.stem] = Page(f, text.decode(errors="replace"))
+    return pages
+
+
+@store_write
+def commit_paths(message: str, paths: list[str], *, metadata: bool = False, operation: Optional[str] = None,
+                 units=(), proofs: Optional[dict] = None) -> Optional[str]:
+    """Commit explicitly owned worktree paths, leaving unrelated edits and staging alone."""
+    if metadata:
+        write_index(committed_index_pages(paths))
+        paths = [*paths, "index.md", "log.md"]
+    paths = list(dict.fromkeys(paths))
+    if not paths:
+        return None
+    flagged = [p for p in paths if p.endswith(".md") and redact_file(WIKI / p)]
+    if flagged and metadata:
+        append_log("redact", message, [f"token-shaped text redacted in {p}" for p in flagged])
+    git("--literal-pathspecs", "add", "-A", "--", *paths)
+    if git("--literal-pathspecs", "diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 0:
+        return None
+    trailers = [f"Wiki-Operation: {operation}"] if operation else []
+    trailers += ["Wiki-Unit: " + json.dumps(sorted(unit), separators=(",", ":")) for unit in units if len(unit) > 1]
+    trailers += ["Wiki-Proof: " + json.dumps([name, pages], sort_keys=True, separators=(",", ":"))
+                 for name, pages in sorted((proofs or {}).items())]
+    trailer = ["-m", "\n".join(trailers)] if trailers else []
+    git("--literal-pathspecs", "commit", "-q", "-m", message, *trailer, "--", *paths)
+    return git("rev-parse", "HEAD").stdout.strip()
+
+
+def checkpoint_notes(names: list[str], message: str) -> Optional[str]:
+    """Give undo the exact selected inputs without versioning or replacing other pending work."""
+    if not names:
+        return None
+    paths = [f"inbox/{name}" for name in names]
+    status = git("--literal-pathspecs", "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching",
+                 "--", *paths).stdout
+    fresh = []
+    for row in filter(None, status.split("\0")):
+        if row.startswith("!! "):
+            raise RuntimeError(f"cannot checkpoint ignored fold input: {row[3:]}")
+        if not row.startswith("?? "):
+            raise RuntimeError(f"fold input has uncommitted edits or staging: {row[3:]}")
+        fresh.append(row[3:])
+    return commit_paths(message, fresh)
 
 
 def committed_subjects() -> set[str]:
@@ -778,20 +1124,26 @@ def lint(pages: dict[str, Page]) -> dict:
         if not p.gated:
             titles.setdefault(p.title.strip().lower(), []).append(p.slug)
     duplicates = [{"title": t, "pages": s} for t, s in titles.items() if len(s) > 1]
+    by_scope = project_page_scopes(pages)
+    canonical = hub_slugs(list(by_scope), persisted_hubs(by_scope))
+    hub_conflicts = [{"scope": s, "canonical": canonical[s], "pages": sorted(p.slug for p in ps)}
+                     for s, ps in sorted(by_scope.items()) if len(ps) > 1]
     idx = WIKI / "index.md"
     drift = not idx.exists() or idx.read_text() != render_index(pages)
     inbox = sorted(f.name for f in INBOX.glob("*.md")) if INBOX.exists() else []
     res = {"pages": len(pages), "dangling": dangling, "orphans": sorted(orphans), "frontmatter": frontmatter,
-           "oversize": oversize, "duplicateTitles": duplicates, "indexDrift": drift, "inbox": inbox}
+           "oversize": oversize, "duplicateTitles": duplicates, "projectHubs": hub_conflicts,
+           "indexDrift": drift, "inbox": inbox}
     res["issues"] = sum(len(res[k]) for k in ("dangling", "orphans", "frontmatter", "oversize",
-                                               "duplicateTitles", "inbox")) + int(drift)
+                                               "duplicateTitles", "projectHubs", "inbox")) + int(drift)
     return res
 
 
 def lint_summary(res: dict) -> str:
     return (f"{res['pages']} pages: {len(res['dangling'])} dangling links, {len(res['orphans'])} orphans, "
             f"{len(res['frontmatter'])} frontmatter errors, {len(res['oversize'])} oversize, "
-            f"{len(res['duplicateTitles'])} duplicate titles, index drift {'yes' if res['indexDrift'] else 'no'}, "
+            f"{len(res['duplicateTitles'])} duplicate titles, {len(res['projectHubs'])} competing hub scopes, "
+            f"index drift {'yes' if res['indexDrift'] else 'no'}, "
             f"{len(res['inbox'])} inbox notes")
 
 
@@ -804,6 +1156,8 @@ def lint_text(res: dict, limit: int = 0) -> str:
     lines += [f"  frontmatter {e['page']}: {e['error']}" for e in cap(res["frontmatter"])]
     lines += [f"  oversize  {o['page']} ({o['chars']} chars)" for o in cap(res["oversize"])]
     lines += [f"  duplicate title {d['title']!r}: {', '.join(d['pages'])}" for d in cap(res["duplicateTitles"])]
+    lines += [f"  competing hubs for {d['scope']} (canonical slug {d['canonical']}): {', '.join(d['pages'])}"
+              for d in cap(res["projectHubs"])]
     lines += [f"  inbox     {n}" for n in cap(res["inbox"])]
     return "\n".join(lines)
 
@@ -857,7 +1211,7 @@ def path_slug(p: str) -> str:
 
 
 def session_header(path: Path) -> tuple[str, str]:
-    """(cwd, title) from a session's first lines (same rules as dream.py)."""
+    """(cwd, title) from a session's first lines."""
     cwd, title, prompt = "", "", ""
     try:
         fh = path.open("rb")
@@ -882,6 +1236,12 @@ def session_header(path: Path) -> tuple[str, str]:
                 title = obj.get("summary", "")
             elif kind == "session":
                 cwd = obj.get("cwd", "")
+                break
+            elif kind == "session_start":  # Droid
+                cwd, title = obj.get("cwd", ""), obj.get("title", "")
+                break
+            elif kind == "session_meta":  # Codex
+                cwd = (obj.get("payload") or {}).get("cwd", "")
                 break
             elif obj.get("cwd") and not cwd:
                 cwd = obj["cwd"]
@@ -984,15 +1344,15 @@ def gate_trigger(f: Path) -> Optional[str]:
     return None
 
 
-def hub_slugs(cwds: list[str]) -> dict[str, str]:
+def hub_slugs(cwds: list[str], known: Optional[dict[str, str]] = None) -> dict[str, str]:
     def base(c: str, depth: int) -> str:
         if c == str(HOME):
             return "home"
         parts = [p for p in c.split("/") if p][-depth:]
         return re.sub(r"[^a-z0-9]+", "-", "-".join(parts).lower()).strip("-") or "root"
 
-    out: dict[str, str] = {}
-    pending = sorted(set(cwds))
+    out = dict(known or {})
+    pending = sorted(set(cwds) - out.keys())
     depth = 1
     while pending and depth < 8:
         names: dict[str, list[str]] = {}
@@ -1033,7 +1393,7 @@ def source_projects() -> list[dict]:
             chars += size
         if files or gated:
             found.append({"slug": slug, "cwd": cwd, "files": files, "gated": gated, "chars": chars})
-    hubs = hub_slugs([p["cwd"] for p in found])
+    hubs = hub_slugs([p["cwd"] for p in found], persisted_hubs(project_page_scopes(load_pages())))
     for p in found:
         p["hub"] = hubs[p["cwd"]]
     return found
@@ -1259,11 +1619,11 @@ def revalidate(batch: dict, projects: list[dict]) -> tuple[dict, list[str]]:
     """A stored plan can predate exclude.txt or gating changes. Keep only files that are still non-gated
     memory of a non-excluded project (gated ones go to copy_gated instead) and recount the batch."""
     live = {f["rel"]: f["chars"] for p in projects for f in p["files"]}
-    slugs = {p["slug"] for p in projects}
+    by_slug = {p["slug"]: p for p in projects}
     files = [r for r in batch["files"] if r in live]
     dropped = [r for r in batch["files"] if r not in live]
     return ({**batch, "files": files, "chars": sum(live[r] for r in files),
-             "projects": [p for p in batch["projects"] if p["slug"] in slugs]}, dropped)
+             "projects": [{**p, "hub": by_slug[p["slug"]]["hub"]} for p in batch["projects"] if p["slug"] in by_slug]}, dropped)
 
 
 def referenced_sources() -> set[str]:
@@ -1325,8 +1685,9 @@ INTEGRATE = threading.Lock()
 # A provider quota or rate limit ends a failed run with an error line from omp such as
 # `429 {"type":"error","error":{"type":"rate_limit_error",...}} retry-after-ms=2068000`. Only the log's
 # last lines count, and only in these shapes, so a quoted 429 in model output does not stop imports.
-LIMIT_LINE = re.compile(r'(?i)^(?:error:?\s*)?(?:402|429)\b|"status(?:Code)?"\s*:\s*(?:402|429)\b'
-                        r'|"type"\s*:\s*"rate_limit_error"|\busage limit\b')
+LIMIT_LINE = re.compile(r'(?i)^(?:(?:api )?error:?\s*)?(?:(?:unexpected status )?(?:402|429)\b|usage limit\b'
+                        r"|you(?:'ve| have) hit your (?:usage )?limit\b)"
+                        r'|"status(?:Code)?"\s*:\s*(?:402|429)\b|"type"\s*:\s*"rate_limit_error"')
 RETRY_AFTER = re.compile(r"(?i)retry-after(-ms)?\W{0,3}(\d+)")
 LIMIT = threading.Event()
 START = threading.Lock()  # held from the stop check through a model spawn, and while a limit is published
@@ -1386,15 +1747,18 @@ def prepare_work(name: str, inbox_files: list[str] = ()) -> tuple[Path, dict[str
     (work / "wiki/pages").mkdir(parents=True)
     (work / "wiki/inbox").mkdir()
     base = {}
-    for p in load_pages().values():
+    visible = {}
+    for s, p in load_pages().items():
         if p.gated:
             continue
         (work / "wiki/pages" / p.path.name).write_text(p.text)
-        base[p.slug] = sha(p.text)
+        base[s] = sha(p.text)
+        visible[s] = p
     for n in inbox_files:
         shutil.copy(INBOX / n, work / "wiki/inbox" / n)
     shutil.copy(WIKI / "SCHEMA.md", work / "wiki/SCHEMA.md")
     shutil.copy(WIKI / "index.md", work / "wiki/index.md")
+    write_fact_baseline(work, visible, {n: (work / "wiki/inbox" / n).read_text(errors="replace") for n in inbox_files})
     return work, base
 
 
@@ -1507,7 +1871,7 @@ def redact_run(cwd: Path, t0: float, extra: list[Path] = ()) -> list[str]:
         side = j.with_suffix("")  # subagent transcripts and tool logs
         if side.is_dir():
             paths += [f for f in side.rglob("*") if f.is_file()]
-    return [str(p) for p in paths if p.is_file() and redact_file(p)]
+    return [str(p) for p in paths if plain_file(p) and redact_file(p)]
 
 
 def cmd_redact_since(args) -> int:
@@ -1528,9 +1892,8 @@ def seconds(spec: str) -> int:
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
 
 
-def runner_command(prompt: str, cwd: Path, max_time: str, model_name: Optional[str] = None) -> list[str]:
+def runner_command(prompt: str, cwd: Path, max_time: str, model_name: str = "") -> list[str]:
     """The headless agent command for one model run; it must be free to edit files under cwd."""
-    model_name = MODEL if model_name is None else model_name
     model = ["--model", model_name] if model_name else []
     if RUNNER == "claude":
         return ["claude", "-p", prompt, "--dangerously-skip-permissions", *model]
@@ -1547,94 +1910,493 @@ def runner_command(prompt: str, cwd: Path, max_time: str, model_name: Optional[s
                 "WIKI_RUNNER_CMD to a command with {prompt}, {cwd} and {model}")
 
 
+def label(model_name: str) -> str:
+    return RUNNER + (f"/{model_name}" if model_name else "")
+
+
 def run_label(kind: str) -> str:
-    return RUNNER + (f"/{PASS_MODEL[kind]}" if PASS_MODEL[kind] else "")
+    return label(PASS_MODELS[kind][0])
+
+
+EVAL_MODEL = os.environ.get("WIKI_EVAL_MODEL", "")  # notes-audit --judge, recall-eval questions; empty: the runner's default
+
+
+def ask_model(prompt: str, model: str = "", timeout: int = 300) -> Optional[str]:
+    """One short text answer from the runner, with no tools and no saved session (notes-audit --judge and
+    recall-eval's questions). None when the run fails."""
+    if not writer_host():
+        raise Usage("WIKI_NOTES_ONLY=1: omit --judge or use recall-eval --no-generate on this host")
+    flag = ["--model", model] if model else []
+    with tempfile.TemporaryDirectory(prefix="wiki-ask-") as tmp:
+        last = os.path.join(tmp, "answer.txt")
+        if RUNNER == "claude":
+            cmd = ["claude", "-p", prompt, *flag, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+        elif RUNNER == "codex":
+            cmd = ["codex", "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "-C", tmp,
+                   "--disable", "hooks", "--disable", "shell_tool", "--disable", "unified_exec",
+                   "-c", 'web_search="disabled"',
+                   *flag, "--output-last-message", last, prompt]
+        elif RUNNER == "omp":
+            cmd = [*shlex.split(os.environ.get("WIKI_OMP", "omp")), "-p", "--no-session", "--no-tools",
+                   "--no-extensions", "--no-skills", *flag, "--thinking", "low", prompt]
+        elif RUNNER == "custom" and RUNNER_CMD:
+            cmd = [a.replace("{prompt}", prompt).replace("{cwd}", tmp).replace("{model}", model) for a in RUNNER_CMD]
+        else:
+            return None
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=tmp, stdin=subprocess.DEVNULL)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode != 0:
+            return None
+        if RUNNER == "codex":
+            try:
+                return Path(last).read_text().strip() or None
+            except OSError:
+                return None
+        return r.stdout.strip() or None
+
+
+# A run that ended on the provider rather than on the work: auth, plan or rate limit, overload. The next
+# model in the chain takes over. Same rule as LIMIT_LINE: the log's last lines, in these shapes only.
+PROVIDER_FAIL = re.compile(r'(?i)^(?:(?:api )?error:?\s*)?(?:unexpected status )?(?:401|403|529)\b'
+                           r'|"status(?:Code)?"\s*:\s*(?:401|403|529)\b'
+                           r'|"type"\s*:\s*"(?:overloaded|authentication)_error"')
+
+
+def provider_failed(log_file: Path) -> bool:
+    try:
+        text = log_file.read_text(errors="replace")[-20_000:]
+    except OSError:
+        return False
+    return any(LIMIT_LINE.search(line) or PROVIDER_FAIL.search(line)
+               for line in [x.strip() for x in text.splitlines() if x.strip()][-20:])
+
+
+MODEL_USED: dict[str, str] = {}  # log file -> runner/model whose run it holds, for the log.md entry
+
+
+def model_used(log_file: Path) -> str:
+    return MODEL_USED.get(str(log_file), RUNNER)
 
 
 def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list[Path] = (),
               stoppable: bool = False, kind: str = "import") -> tuple[Optional[int], float]:
-    """Run the model runner to completion; (exit code, seconds). A stoppable run checks LIMIT under
-    START right before spawning and returns (None, 0) without starting when a provider limit came in.
-    A run past max_time is stopped and counts as failed (exit 124)."""
+    """Run the model runner to completion; (exit code, seconds). With a fallback chain in the pass's model
+    setting, a run that fails on the provider goes to the next model; each failed
+    attempt's log is kept beside `log_file` as `<name>.<model>.log`, `log_file` holds the last attempt, and
+    `model_used(log_file)` names its runner and model. A stoppable run checks LIMIT under START right before
+    each spawn and returns (None, 0) without starting when a provider limit came in. A run past max_time is
+    stopped and counts as failed (exit 124)."""
     limit = seconds(max_time)  # a bad value fails here, before anything starts
-    cmd = (["caffeinate", "-i"] if shutil.which("caffeinate") else []) + sandbox_prefix() + \
-        runner_command(prompt, cwd, max_time, PASS_MODEL[kind])
+    models = PASS_MODELS[kind]
+    prefix = (["caffeinate", "-i"] if shutil.which("caffeinate") else []) + sandbox_prefix()
     log_file.parent.mkdir(parents=True, exist_ok=True)
     (STATE / "sessions").mkdir(parents=True, exist_ok=True)
+    kept: list[Path] = []
     t0 = time.time()
-    with START if stoppable else contextlib.nullcontext():  # released once spawned, not when done
-        if stoppable and LIMIT.is_set():
-            return None, 0.0
-        fh = log_file.open("w")
-        try:
-            proc = subprocess.Popen(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                    start_new_session=True)
-        except BaseException:
-            fh.close()
-            raise
-    with fh:
-        try:
-            rc = proc.wait(timeout=limit + 120)  # omp enforces max_time itself; this is the backstop
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGTERM)
+    rc: Optional[int] = None
+    try:
+        for i, model in enumerate(models):
+            cmd = prefix + runner_command(prompt, cwd, max_time, model)
+            with START if stoppable else contextlib.nullcontext():  # released once spawned, not when done
+                if stoppable and LIMIT.is_set():
+                    return None, 0.0
+                fh = log_file.open("w")
+                try:
+                    proc = subprocess.Popen(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT,
+                                            stdin=subprocess.DEVNULL, start_new_session=True)
+                except FileNotFoundError as exc:  # the runner's CLI is not installed
+                    fh.write(f"cannot run {cmd[0]}: {exc}\n")
+                    proc = None
+                except BaseException:
+                    fh.close()
+                    raise
+            with fh:
+                if proc is None:
+                    rc = 127
+                else:
+                    try:
+                        rc = proc.wait(timeout=limit + 120)  # omp enforces max_time itself; this is the backstop
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=30)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        with contextlib.suppress(ProcessLookupError):  # children that ignored SIGTERM go too
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                        fh.write(f"\nwiki: stopped after {max_time}\n")
+                        rc = 124
+            MODEL_USED[str(log_file)] = label(model)
+            if rc == 0 or i == len(models) - 1 or not provider_failed(log_file):
+                return rc, time.time() - t0
+            moved = log_file.with_name(f"{log_file.stem}.{re.sub(r'[^A-Za-z0-9.-]+', '-', model)}{log_file.suffix}")
+            log_file.replace(moved)
+            kept.append(moved)
+            print(f"[{datetime.now():%H:%M}] {label(model)} failed on the provider (exit {rc}, log {moved}); "
+                  f"trying {models[i + 1]}", file=sys.stderr, flush=True)
+        return rc, time.time() - t0
+    finally:
+        redact_run(cwd, t0 - 1, [log_file, *kept, *extra])
+
+
+def plain_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1
+
+
+def scratch_links(root: Path):
+    """Links left by a model are not safe to read or promote."""
+    for d, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            p = Path(d) / name
             try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                pass
-            with contextlib.suppress(ProcessLookupError):  # children that ignored SIGTERM go too
-                os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            rc = 124
-    redact_run(cwd, t0 - 1, [log_file, *extra])
-    return rc, time.time() - t0
+                st = p.lstat()
+            except OSError:
+                continue
+            if p.is_symlink() or (not p.is_dir() and st.st_nlink > 1):
+                yield p
 
 
-def integrate(work: Path, base: dict[str, str], tag: str, inbox_given: list[str] = ()) -> dict:
+def drop_links(root: Path) -> None:
+    for p in scratch_links(root):
+        p.unlink()
+
+
+def dependency_units(paths, links) -> list[set[str]]:
+    """Connect mutations that carry the same fact; leave disjoint changes independent."""
+    known = set(paths)
+    units = []
+    for link in links:
+        members = known.intersection(link)
+        if not members:
+            continue
+        rest = []
+        for unit in units:
+            if members & unit:
+                members.update(unit)
+            else:
+                rest.append(unit)
+        rest.append(members)
+        units = rest
+    covered = {p for unit in units for p in unit}
+    return [*units, *({p} for p in sorted(known - covered))]
+
+
+def done_dependencies(note: dict) -> set[str]:
+    if note["kind"] is not NoteKind.DONE:
+        return set()
+    first = note["body"].split("\n", 1)[0]
+    if match := re.match(r"The open item `[a-f0-9]{8}` from wiki://([a-z0-9-]+)\b", first):
+        return {f"pages/{match[1]}.md"}
+    if match := re.match(r"The open item `[a-f0-9]{8}` from the note note/([^/\s]+\.md)\b", first):
+        return {f"inbox/{match[1]}"}
+    return set()
+
+
+def validate_acknowledgements(requested: list[dict], accepted: dict[str, Page], writes: dict[str, Page],
+                              deleted: set[str], inbox_changes: Optional[dict[str, Optional[dict]]] = None,
+                              eligible: Optional[dict[str, set[str]]] = None) -> dict[str, set[str]]:
+    """Require provenance on the effective target, or prove a done receipt closed its item."""
+    cited = {}
+    for p in accepted.values():
+        for source in p.sources:
+            if source.startswith("note/"):
+                cited.setdefault(source, set()).add(p.slug)
+    done = {}
+    inbox_changes = inbox_changes or {}
+    closures = []
+    for n in requested:
+        if n["kind"] is NoteKind.DONE:
+            closures.append(n)
+            continue
+        pages = cited.get(f"note/{n['file']}", set())
+        if eligible is not None:
+            pages = pages & eligible[n["file"]]
+        if n["kind"] is NoteKind.PAGE:
+            pages = pages.intersection((n["page"],)) if isinstance(n["page"], str) else set()
+        safe = {slug for slug in pages if accepted[slug].gated == (n["gated"] or "")}
+        if safe:
+            done[n["file"]] = {f"pages/{slug}.md" for slug in safe}
+    if closures:
+        projected = committed_pages()
+        projected.update(writes)
+        page_items = [item for slug, p in projected.items() if slug not in deleted and not p.gated
+                      for item in pend_page_items(p)]
+        open_ids = {item["id"] for item in page_items}
+        pending = {n["file"]: n for n in closure_inbox_notes()}
+        pending.update(inbox_changes)
+        for n in pending.values():
+            if n and n["kind"] is not NoteKind.DONE and not n["gated"] and n["file"] not in done:
+                open_ids.update(item["id"] for item in pend_note_items(n))
+        for n in closures:
+            if note_done_id(n["body"]) in open_ids:
+                continue
+            # Folding an inbox task can change its ID (IDs also encode the source).
+            item = re.search(r"^Item: (.+)$", n["body"], re.M)
+            if item and any(p["text"] == item[1] for p in page_items):
+                continue
+            done[n["file"]] = done_dependencies(n)
+            if not done[n["file"]]:  # Older receipts may not name their source in the canonical form.
+                done[n["file"]] = {*(f"pages/{slug}.md" for slug in writes.keys() | deleted),
+                                   *(f"inbox/{name}" for name in done if name != n["file"])}
+    return done
+
+
+def proof_digest(page: Page) -> str:
+    return sha(json.dumps([page.title, page.summary, page.body], ensure_ascii=False))
+
+
+def quotes_fact(page: Page, fact: str) -> bool:
+    def lines(text):
+        return [" ".join(line.split()).removeprefix("- ") for line in text.splitlines() if line.strip()]
+
+    needle, body = lines(fact), lines(page.body)
+    return bool(needle) and any(body[i:i + len(needle)] == needle for i in range(len(body) - len(needle) + 1))
+
+
+def ack_proofs(consumed: dict[str, set[str]], pages: dict[str, Page]) -> dict[str, dict[str, str]]:
+    return {name: {path: proof_digest(pages[Path(path).stem]) for path in related
+                   if path.startswith("pages/") and Path(path).stem in pages}
+            for name, related in consumed.items()}
+
+
+def empty_integration() -> dict:
+    return {key: [] for key in ("added", "updated", "deleted", "conflicts", "conflictNotes", "notes", "inboxDone")}
+
+
+class PromotionRejected(RuntimeError):
+    pass
+
+
+def merge_destinations(data: object) -> dict[str, str]:
+    if not isinstance(data, dict) or any(not isinstance(s, str) or not SLUG_OK.fullmatch(s)
+                                         for pair in data.items() for s in pair):
+        raise PromotionRejected("invalid page merge destinations")
+    return data
+
+
+def parse_page_redirects(raw: Optional[bytes]) -> dict[str, str]:
+    if raw is None:
+        return {}
+    try:
+        return merge_destinations(json.loads(raw))
+    except (ValueError, PromotionRejected) as exc:
+        raise PromotionRejected(f"invalid committed {PAGE_REDIRECTS}") from exc
+
+
+def committed_page_redirects(ref: str = "HEAD") -> dict[str, str]:
+    return parse_page_redirects(git_bytes("show", f"{ref}:{PAGE_REDIRECTS}"))
+
+
+def prepare_page_redirects(destinations: dict[str, str]) -> str:
+    path = WIKI / PAGE_REDIRECTS
+    status = git("status", "--porcelain", "--ignored=matching", "--", PAGE_REDIRECTS).stdout
+    if (status or path.is_symlink() or (path.exists() and not plain_file(path))
+            or git("check-ignore", "-q", "--", PAGE_REDIRECTS, check=False).returncode != 1):
+        raise PromotionRejected(f"cannot update {PAGE_REDIRECTS}: uncommitted, ignored, or not a regular file")
+    return json.dumps({**committed_page_redirects(), **destinations}, indent=2, sort_keys=True) + "\n"
+
+
+def retarget_fold_notes(work: Path, notes: list[dict], visible: dict[str, str]) -> list[dict]:
+    if not any(n["kind"] is NoteKind.PAGE and n["page"] not in visible for n in notes if isinstance(n["page"], str)):
+        return notes
+    redirects = committed_page_redirects()
+    resolved = []
+    for n in notes:
+        slug = old = n["page"]
+        if n["kind"] is NoteKind.PAGE and isinstance(slug, str):
+            seen = set()
+            while slug in redirects and slug not in visible and slug not in seen:
+                existing = PAGES / f"{slug}.md"
+                if existing.exists() or existing.is_symlink():
+                    break  # a live page wins, even when it is gated or held back from this run
+                seen.add(slug)
+                slug = redirects[slug]
+            if slug != old and slug in visible:
+                path = work / "wiki/inbox" / n["file"]
+                meta, body, _ = parse_frontmatter(path.read_text(errors="replace"))
+                path.write_text(dump_frontmatter({**meta, "page": slug}) + body)
+                n = {**n, "page": slug}
+        resolved.append(n)
+    return resolved
+
+
+def fold_destinations(work: Path) -> dict[str, str]:
+    receipt = work / "page-merges.json"
+    if not receipt.exists():
+        return {}
+    try:
+        if plain_file(receipt):
+            return merge_destinations(json.loads(receipt.read_text()))
+    except (OSError, ValueError):
+        pass
+    raise PromotionRejected("invalid page-merges.json")
+
+
+def promotion_page_state() -> tuple[set[str], set[str]]:
+    status = git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=no", "--", "pages").stdout
+    return tree_pages(), {row[3:] for row in status.split("\0") if row}
+
+
+def preflight_promoted_pages(slugs: set[str], writes: set[str], destinations: dict[str, str],
+                             tracked: set[str], dirty: set[str]) -> None:
+    """Check page writes and unchanged acknowledgement evidence against Git, not just scratch."""
+    if not slugs:
+        return
+    if PAGES.is_symlink() or not PAGES.is_dir():
+        raise PromotionRejected("pages is not a regular directory")
+    survivors = set(destinations.values())
+    for slug in sorted(slugs):
+        label = "merge destination" if slug in survivors else "page"
+        path = f"pages/{slug}.md"
+        f = WIKI / path
+        if path in dirty:
+            raise PromotionRejected(f"{label} {slug} has uncommitted changes")
+        if path in tracked:
+            if not plain_file(f):
+                raise PromotionRejected(f"{label} {slug} is not a regular page file")
+        elif (slug not in writes or f.exists() or f.is_symlink()
+              or git("check-ignore", "-q", "--", path, check=False).returncode != 1):
+            raise PromotionRejected(f"{label} {slug} would not be versioned")
+
+
+def validate_page_merges(base: dict[str, str], missing: set[str], destinations: dict[str, str],
+                         live: dict[str, Page], accepted: dict[str, Page],
+                         tracked: set[str], dirty: set[str]) -> None:
+    for slug in sorted(missing):
+        p = live.get(slug)
+        path = f"pages/{slug}.md"
+        if p and (p.gated or p.kind in ("user", "feedback")):
+            raise PromotionRejected(f"cannot delete protected page {slug}")
+        if p and p.hub_for:
+            raise PromotionRejected(f"cannot delete canonical hub {slug}")
+        if path not in tracked:
+            raise PromotionRejected(f"cannot delete unversioned page {slug}")
+        if p is None or path in dirty or not plain_file(p.path) or sha(p.text) != base[slug]:
+            raise PromotionRejected(f"cannot delete locally changed page {slug}")
+        target = accepted.get(destinations.get(slug))
+        if target is None:
+            raise PromotionRejected(f"deletion of {slug} needs an accepted merge destination")
+        if not set(p.sources).issubset(target.sources):
+            raise PromotionRejected(f"merge destination {target.slug} is missing sources from {slug}")
+    if extra := destinations.keys() - missing:
+        raise PromotionRejected(f"reported page merges without deletions: {', '.join(sorted(extra))}")
+
+
+@store_write
+def integrate(work: Path, base: dict[str, str], tag: str, notes: list[dict] = (),
+              *, fold: bool = False, acknowledge: list[dict] = (),
+              destinations: Optional[dict[str, str]] = None, fact_baseline: Optional[dict] = None) -> dict:
     """Three-way merge of the scratch copy into the live wiki. A page is taken when the live page
     still matches the base the run started from (or both are new); otherwise the run's version goes
     to inbox/ for a serial merge pass, so parallel runs never overwrite each other."""
     live = load_pages()
     gated = {s for s, p in live.items() if p.gated}
-    res = {"added": [], "updated": [], "deleted": [], "conflicts": [], "notes": [], "inboxDone": []}
+    folded = {s.lower() for s in live}  # macOS folds case: `Foo.md` would overwrite `foo.md`
+    res = empty_integration()
+    inbox = work / "wiki/inbox"
+    inbox_given = {n["file"] for n in notes}
+    accepted = {}
     scratch = {f.stem: f.read_text(errors="replace") for f in sorted((work / "wiki/pages").glob("*.md"))}
-    INBOX.mkdir(exist_ok=True)
+    writes, rejected = {}, []
+
+    def reject(slug: str, text: str, why: str) -> None:
+        rejected.append((slug, text, why))
 
     def to_inbox(slug: str, text: str, why: str) -> None:
         f = unique_note(slug, tag)
-        f.write_text(f"<!-- conflict: batch {tag} {why}; fold its new facts and sources into "
+        f.write_text(f"{CONFLICT_HEAD}{tag} {why}; fold its new facts and sources into "
                      f"pages/{slug}.md -->\n{text}")
+        res["conflictNotes"].append(f.name)
         res["conflicts"].append(slug)
 
     for slug, text in scratch.items():
         b = base.get(slug)
         if b is not None and sha(text) == b:
+            cur = live.get(slug)
+            if (notes or destinations) and cur is not None and sha(cur.text) == b and not cur.gated and not page_errors(cur):
+                accepted[slug] = cur
             continue
         cur = live.get(slug)
-        if slug in gated:
-            to_inbox(slug, text, "wrote a page under a gated slug")
+        page = Page(PAGES / f"{slug}.md", text)
+        # Canonical designation is owned by the importer; model output cannot add or drop it.
+        page.meta.pop("hub-for", None)
+        if cur and cur.hub_for:
+            if page.kind != "project" or page.gated or not set(cur.hub_for).issubset(as_list(page.scope)):
+                reject(slug, text, "proposed removing a canonical hub's scope or project kind")
+                continue
+            page.meta["hub-for"] = cur.hub_for
+        if not SLUG_OK.match(slug) or (cur is None and slug.lower() in folded):
+            reject(slug, text, "wrote a page under a non-canonical slug or another casing of a live page")
+        elif slug in gated:
+            reject(slug, text, "wrote a page under a gated slug")
+        elif fold and page_errors(page):
+            reject(slug, text, "wrote invalid page frontmatter")
         elif (b is None and cur is None) or (b is not None and cur is not None and sha(cur.text) == b):
-            page = Page(PAGES / f"{slug}.md", text)
-            (PAGES / f"{slug}.md").write_text(normalized_text(page) if page.meta else text)
+            text = normalized_text(page) if page.meta else text
+            writes[slug] = Page(page.path, text)
+            if (notes or destinations) and not page.gated and not page_errors(writes[slug]):
+                accepted[slug] = writes[slug]
+            folded.add(slug.lower())
             res["added" if cur is None else "updated"].append(slug)
         elif cur is None:
-            to_inbox(slug, text, "edited a page another run deleted")
+            reject(slug, text, "edited a page another run deleted")
         else:
-            to_inbox(slug, text, "edited this page from an older copy" if b else "created a page another run created first")
-    for slug, b in base.items():
-        if slug not in scratch and slug in live and sha(live[slug].text) == b:
-            live[slug].path.unlink()
-            res["deleted"].append(slug)
-    for note in sorted((work / "wiki/inbox").glob("*.md")):
+            reject(slug, text, "edited this page from an older copy" if b else "created a page another run created first")
+    deleted = set(destinations or {})
+    consumed = {}
+    if destinations is not None:
+        tracked, dirty = promotion_page_state()
+        validate_page_merges(base, base.keys() - scratch.keys(), destinations, live, accepted, tracked, dirty)
+        if acknowledge:
+            consumed = validate_acknowledgements([n for n in acknowledge if not (inbox / n["file"]).exists()],
+                                                 accepted, writes, deleted)
+    INBOX.mkdir(exist_ok=True)
+    if destinations is not None:
+        written = {f"pages/{slug}.md": page.text.encode() for slug, page in writes.items()}
+        removed = {*(f"pages/{slug}.md" for slug in deleted), *(f"inbox/{name}" for name in consumed)}
+        dependencies = [{f"inbox/{name}", *related} for name, related in consumed.items()]
+        if fact_baseline is not None:
+            # A local draft cannot prove that a fact will survive the commit.
+            stable = {s: p for s, p in live.items() if s in base and s not in writes and s not in deleted
+                      and f"pages/{s}.md" in tracked and f"pages/{s}.md" not in dirty}
+            dependencies.extend(fact_dependencies(work, fact_baseline, stable, writes, deleted, consumed))
+
+        def guard(paths):
+            slugs = {Path(path).stem for path in paths if path.startswith("pages/") and Path(path).stem not in deleted}
+            names = {Path(path).name for path in paths if path.startswith("inbox/")}
+            for name in names:
+                slugs.update(Path(p).stem for p in consumed[name] if p.startswith("pages/") and Path(p).stem not in deleted)
+            slugs.update(to for s, to in destinations.items() if f"pages/{s}.md" in paths)
+            preflight_promoted_pages(slugs, set(writes), destinations, tracked, dirty)
+
+        applied, units, failures = promote_dependency_units(written, removed, dependencies, destinations, guard)
+        for kind in ("added", "updated"):
+            res[kind] = [s for s in res[kind] if f"pages/{s}.md" in applied]
+        res["deleted"] = [s for s in sorted(deleted) if f"pages/{s}.md" in applied]
+        res["inboxDone"] = [n for n in consumed if f"inbox/{n}" in applied]
+        res["units"], res["errors"] = units, failures
+        res["proofs"] = ack_proofs({n: consumed[n] for n in res["inboxDone"]}, accepted)
+    else:
+        for page in writes.values():
+            page.path.write_text(page.text)
+    for row in rejected:
+        to_inbox(*row)
+    for note in sorted(inbox.glob("*.md")):
         if note.name in inbox_given:
             continue
         f = unique_note(note.stem.split("--")[0], tag)
         shutil.copy(note, f)
         res["notes"].append(f.name)
-    for n in inbox_given:  # a merge run deletes the notes it folded in
-        if not (work / "wiki/inbox" / n).exists() and (INBOX / n).exists():
-            (INBOX / n).unlink()
-            res["inboxDone"].append(n)
     return res
+
+
+def integration_paths(res: dict) -> list[str]:
+    return [*(f"pages/{slug}.md" for kind in ("added", "updated", "deleted") for slug in res[kind]),
+            *([PAGE_REDIRECTS] if res["deleted"] else []),
+            *(f"inbox/{name}" for kind in ("notes", "conflictNotes", "inboxDone") for name in res[kind])]
 
 
 def unique_note(target: str, tag: str) -> Path:
@@ -1692,6 +2454,21 @@ def mode_text(tier: str) -> str:
             "(`feedback-<project>-<topic>`), which you may create.")
 
 
+def persist_import_hubs(projects: list[dict], res: dict) -> None:
+    for proj in projects:
+        slug, scope = proj["hub"], proj["cwd"]
+        path = PAGES / f"{slug}.md"
+        if not plain_file(path):
+            continue
+        p = Page(path)
+        if p.kind != "project" or p.gated or scope not in as_list(p.scope) or scope in p.hub_for:
+            continue
+        p.meta["hub-for"] = sorted([*p.hub_for, scope])
+        path.write_text(dump_frontmatter(p.meta) + p.body)
+        if slug not in res["added"] and slug not in res["updated"]:
+            res["updated"].append(slug)
+
+
 def run_import_batch(batch: dict, n: int, total: int, retry: bool = True) -> Optional[dict]:
     """One model run for a batch, integrated and committed. None when a provider limit stopped imports."""
     if LIMIT.is_set():
@@ -1741,6 +2518,8 @@ def run_import_batch(batch: dict, n: int, total: int, retry: bool = True) -> Opt
         limited = check_limit(rc, log_file)
     with INTEGRATE:
         res = integrate(work, base, batch["name"])
+        if rc == 0:
+            persist_import_hubs(batch["projects"], res)
         referenced = referenced_sources()
         uncovered = [r for r in batch["files"] if r not in referenced]
         noted = covered_by_notes(work, uncovered)
@@ -1753,7 +2532,7 @@ def run_import_batch(batch: dict, n: int, total: int, retry: bool = True) -> Opt
                 f"{len(batch['files'])} memory files, {batch['chars'] // 1024} KB, "
                 f"projects: {', '.join(p['hub'] for p in batch['projects'])}",
                 *([f"dropped from the stored plan (now excluded, gated or gone): {len(dropped)}"] if dropped else []),
-                f"runner {run_label('import')}, {secs / 60:.1f} min, exit {rc}, log {log_file}",
+                f"runner {model_used(log_file)}, {secs / 60:.1f} min, exit {rc}, log {log_file}",
                 *result_lines(res),
                 f"uncovered after batch: {len(uncovered) - len(noted)} (+{len(noted)} waiting in inbox notes)",
                 *([f"check: {len(unchecked & set(batch['files']))} of the batch's files uncovered in its copy"]
@@ -1808,15 +2587,26 @@ def refresh_projects() -> list[dict]:
     return _PROJECTS_CACHE
 
 
-def run_merge_pass(name: str, inbox_files: list[str], lint_findings: str) -> Optional[dict]:
+def run_merge_pass(name: str, notes: list[dict], lint_findings: str) -> Optional[dict]:
+    """One model pass folding `notes` (from read_note) into pages; the prompt gives each note's parsed kind."""
     if LIMIT.is_set():
         return None
-    inbox_files = [n for n in inbox_files if note_gate(INBOX / n) is None]  # staging never takes a gated note
+    # staging never takes a gated note: each gate is read again here, so a note gated since the listing stays out
+    notes = [n for n in notes if note_gate(INBOX / n["file"]) is None]
+    inbox_files = [n["file"] for n in notes]
     with INTEGRATE:
+        checkpoint_notes(inbox_files, f"checkpoint notes before {name}")
         work, base = prepare_work(name, inbox_files)
+        fact_baseline = load_fact_baseline(work)
+        note_blobs = {n: (work / "wiki/inbox" / n).read_bytes() for n in inbox_files}
+        try:
+            notes = retarget_fold_notes(work, notes, base)
+        except PromotionRejected:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+    listed = [f"- `wiki/inbox/{n['file']}` (kind: {n['kind'].value})" for n in notes]
     prompt = render("merge.md", BATCH=name, DATE=today(), WORK=str(work), SCHEMA=schema_text(),
-                    INBOX="\n".join(f"- `wiki/inbox/{n}`" for n in inbox_files) or "- none",
-                    LINT=lint_findings or "- none", CHECK=f"{SELF} _check {work}")
+                    INBOX="\n".join(listed) or "- none", LINT=lint_findings or "- none", CHECK=f"{SELF} _check {work}")
     log_file = STATE / "logs" / f"import-{name}.log"
     rc, secs = run_model(prompt, work, log_file, MAX_TIME, stoppable=True, kind="fold")
     if rc is None:
@@ -1825,21 +2615,43 @@ def run_merge_pass(name: str, inbox_files: list[str], lint_findings: str) -> Opt
     with START:
         limited = check_limit(rc, log_file)
     with INTEGRATE:
-        res = integrate(work, base, name, inbox_files)
-        status = "" if rc == 0 else f" (partial, exit {rc})"
+        res = empty_integration()
+        error = None
+        if rc == 0:
+            drop_links(work)  # never follow a link the model left in scratch
+            # a note the pass condensed away goes on its page verbatim, so no fold loses a saved fact
+            kept = keep_lost_notes(work, notes, note_blobs)
+            unchanged = [n for n in notes if (INBOX / n["file"]).is_file()
+                         and (INBOX / n["file"]).read_bytes() == note_blobs[n["file"]]]
+            try:
+                res = integrate(work, base, name, notes, fold=True, acknowledge=unchanged,
+                                destinations=fold_destinations(work), fact_baseline=fact_baseline)
+            except PromotionRejected as exc:
+                error = str(exc)
+                rc = 1
         sha_ = None
-        if not (limited and not any(res.values())):
-            append_log("import", name + status, [f"{len(inbox_files)} inbox notes given; runner {run_label('fold')}, "
-                                                 f"{secs / 60:.1f} min, exit {rc}, log {log_file}",
-                                                 *result_lines(res)])
-            sha_ = commit(f"import {name}{status}")
+        if rc == 0:
+            failures = res.pop("errors", [])
+            paths = integration_paths(res)
+            units = res.pop("units", [])
+            proofs = res.pop("proofs", {})
+            if paths or not failures:
+                append_log("import", name, [f"{len(inbox_files)} inbox notes given; runner {model_used(log_file)}, "
+                                            f"{secs / 60:.1f} min, exit {rc}, log {log_file}", *result_lines(res),
+                                            *([f"kept verbatim (facts lost in the fold) {len(kept)}: "
+                                               + ", ".join(kept[:20])] if kept else [])])
+                sha_ = commit_paths(f"import {name}", paths, metadata=True, units=units, proofs=proofs)
+            if failures:
+                error = "; ".join(f"{f['path']}: {f['reason']}" for f in failures)
+                rc = 1
     record_run({"kind": "merge", "batch": name, "rc": rc, "seconds": round(secs), "commit": sha_,
                 "date": datetime.now().isoformat(timespec="seconds")})
     print(f"[{datetime.now():%H:%M}] {name}: exit {rc}, {secs / 60:.1f} min, folded {len(res['inboxDone'])}"
-          f"/{len(inbox_files)}", file=sys.stderr, flush=True)
+          f"/{len(inbox_files)}" + (f"; {error}" if error else ""), file=sys.stderr, flush=True)
     if rc == 0:
         shutil.rmtree(work, ignore_errors=True)
-    return {"batch": name, "rc": rc, "seconds": round(secs), "commit": sha_, "limited": limited, **res}
+    return {"batch": name, "rc": rc, "seconds": round(secs), "commit": sha_, "limited": limited,
+            **({"error": error} if error else {}), **res}
 
 
 def next_name(prefix: str) -> str:
@@ -1847,43 +2659,44 @@ def next_name(prefix: str) -> str:
     return f"{prefix}-{n:02d}"
 
 
-def merge_rounds(max_rounds: int = 6) -> list[dict]:
+def merge_rounds(max_rounds: int = 6, *, selected: Optional[set[str]] = None) -> tuple[list[dict], list[str]]:
     """Fold inbox notes serially, grouped by target page, in chunks that fit one run."""
-    results = []
+    results, gated = [], []
     for _ in range(max_rounds):
-        folded = fold_gated_notes()
-        if folded:
-            append_log("fold", "gated notes", [f"{len(folded)} gated notes placed verbatim, no model"])
-            commit("fold gated notes")
-        # a gated note never reaches a model: each listed file is checked itself, so one saved just now
-        # is either absent from this round or seen as gated
-        notes = [f for f in sorted(INBOX.glob("*.md"), key=lambda f: f.name) if note_gate(f) is None]
+        # Refuse dirty tracked inputs before any gated note or earlier model chunk commits.
+        dirty = git("status", "--porcelain", "-z", "--no-renames", "--untracked-files=no", "--", "inbox").stdout
+        if path := next((r[3:] for r in dirty.split("\0") if r.endswith(".md") and Path(r[3:]).parent == Path("inbox")), None):
+            raise RuntimeError(f"fold input has uncommitted edits or staging: {path}")
+        gated.extend(fold_gated_notes(selected))
+        # A gated note never reaches the model, even when it arrived during an import.
+        notes = [n for f in sorted(INBOX.glob("*.md")) if (selected is None or f.name in selected)
+                 and (n := read_note(f)) and not n["gated"]]
         if not notes:
             break
         chunks, cur, size, last_target = [], [], 0, None
-        for f in notes:
+        for n in notes:
             # an agent note stands alone; other notes stay with the notes for the same page
-            target = f.name if f.name.startswith(NOTE_PREFIX) else f.name.split("--")[0]
-            sz = f.stat().st_size
+            target = n["file"].split("--")[0] if n["kind"] in (NoteKind.CONFLICT, NoteKind.TARGET) else n["file"]
+            sz = (INBOX / n["file"]).stat().st_size
             if cur and size + sz > BATCH_CHARS * 0.7 and target != last_target:
                 chunks.append(cur)
                 cur, size = [], 0
-            cur.append(f.name)
+            cur.append(n)
             size += sz
             last_target = target
         if cur:
             chunks.append(cur)
         progressed = False
-        for i, names in enumerate(chunks):
+        for i, chunk_ in enumerate(chunks):
             findings = lint_text(lint(load_pages()), limit=150) if i == len(chunks) - 1 else ""
-            r = run_merge_pass(next_name("merge"), names, findings)
+            r = run_merge_pass(next_name("merge"), chunk_, findings)
             if r is None:
                 break
             results.append(r)
             progressed |= bool(r["inboxDone"])
         if not progressed or LIMIT.is_set():
             break
-    return results
+    return results, gated
 
 
 def gap_plan(projects: list[dict], missing: list[str]) -> list[dict]:
@@ -1967,8 +2780,8 @@ def cmd_index(args) -> int:
     cwd = resolve_cwd(args.cwd)
     if cwd is None:
         text = render_index(pages)
-        out(args, {"pages": [{"slug": p.slug, "kind": p.kind, "summary": p.summary, "gated": p.gated or None}
-                             for p in pages.values()]}, text.rstrip())
+        out(args, {"pages": [{"slug": p.slug, "address": address(p.slug), "kind": p.kind, "summary": p.summary,
+                              "gated": p.gated or None} for p in pages.values()]}, text.rstrip())
         return 0
     sections = scoped_index(pages, cwd)
     hubs = [h.slug for h in hubs_for(pages, cwd)]
@@ -1978,14 +2791,14 @@ def cmd_index(args) -> int:
     return 0
 
 
-DEJAVU_RECALL = ("- `dejavu memory search <the thing in plain words>` also searches the wiki pages, by meaning when an "
-                 "embeddings key is set; open a `wiki:<slug>` hit with `wiki read <slug>`. `dejavu <terms>` searches "
-                 "past session transcripts for what was said.")
+DEJAVU_RECALL = ("- With dejavu installed, `wiki search` also ranks pages by meaning (`--no-semantic` for literal words "
+                 "only; `--gated` never sends the query to it), and `dejavu <terms>` searches past session transcripts "
+                 "for what was said.")
 
 
 def agent_prompt() -> str:
-    """prompts/agent.md, the recall and save instructions a session gets. When dejavu is on PATH it can
-    search the same pages by meaning, so the recall list names it."""
+    """prompts/agent.md, the recall and save instructions a session gets. When dejavu is on PATH, `wiki
+    search` fuses its meaning search and it can search session transcripts, so the recall list says so."""
     text = (CODE / "prompts/agent.md").read_text().rstrip()
     if shutil.which("dejavu"):
         anchor = "Follow `[[slug]]` links."
@@ -1997,7 +2810,7 @@ def cmd_context(args) -> int:
     ensure_repo()
     if args.budget_chars < 1:
         raise Usage("--budget-chars must be at least 1")
-    data = context_with_notes(resolve_cwd(args.cwd or os.getcwd()), args.budget_chars)
+    data = context_with_notes(resolve_cwd(args.cwd or here()), args.budget_chars)
     if args.instructions:  # how to recall and save, for a session-start hook; on top of the budget
         data["text"] = (agent_prompt() + "\n\n" + data["text"]).rstrip()
         data["chars"] = len(data["text"])
@@ -2005,35 +2818,44 @@ def cmd_context(args) -> int:
     return 0
 
 
+HOOK_CAP = {"claude": 10000}  # Claude Code swaps a longer additionalContext for a 2 KB preview and a file path
+MEMORY_MARK = "Your persistent memory is a wiki of topic pages"  # opens prompts/agent.md; the agy hook looks for it
+
+
 def cmd_hook(args) -> int:
-    """What an agent's session-start hook runs: the memory block for the project named in the hook input
-    on stdin, in the shape that agent reads. It never fails: on any problem it prints nothing (agy: {})
-    and exits 0, so a broken wiki cannot block a session."""
+    """What an agent's session-start hook runs: the same block as `context --instructions` for the
+    project named in the hook input on stdin (`cwd`; agy: its first `workspacePaths` entry), in the
+    shape that agent reads. It never fails: on any problem it prints nothing (agy: {}) and exits 0, so a
+    broken wiki cannot block a session."""
     try:
         raw = "" if sys.stdin.isatty() else sys.stdin.read()
         data = json.loads(raw) if raw.strip() else {}
         data = data if isinstance(data, dict) else {}
+        cwd = data.get("cwd")
         paths = data.get("workspacePaths")
-        cwd = data.get("cwd") or (paths[0] if isinstance(paths, list) and paths else None)
+        if args.format == "agy" and not cwd and isinstance(paths, list) and paths:
+            cwd = paths[0]
         if not (isinstance(cwd, str) and os.path.isdir(cwd)):
-            cwd = os.getcwd()
-        text = ""
-        # Antigravity runs its hook before every model call. The injected message stays in the
-        # conversation, so add it only when the transcript does not hold one yet.
+            cwd = here()
+        # Antigravity runs its hook before every model call, and the injected message stays in the
+        # conversation: add it only when the transcript does not hold one yet.
         seen = False
         transcript = data.get("transcriptPath")
         if args.format == "agy" and isinstance(transcript, str) and os.path.isfile(transcript):
             with open(transcript, errors="replace") as fh:
                 seen = any('"type":"USER_INPUT"' in line and MEMORY_MARK in line for line in fh)
+        text = ""
         if not seen:
             ensure_repo()
-            text = (agent_prompt() + "\n\n" + context_with_notes(resolve_cwd(cwd), 16000)["text"]).rstrip()
+            head = agent_prompt().rstrip() + "\n\n"
+            budget = min(16000, HOOK_CAP.get(args.format, 16000) - len(head) - 100)
+            text = (head + context_with_notes(resolve_cwd(cwd), budget)["text"]).rstrip()
     except Exception:  # noqa: BLE001 - a hook must never break the session it runs in
         text = ""
-    if args.format == "text":
-        print(text, end="\n" if text else "")
-    elif args.format == "agy":
+    if args.format == "agy":
         print(json.dumps({"injectSteps": [{"userMessage": text}]} if text else {}))
+    elif text and args.format == "text":
+        print(text)
     elif text:
         reply = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
         if args.format == "droid":
@@ -2042,52 +2864,219 @@ def cmd_hook(args) -> int:
     return 0
 
 
+def page_json(p) -> dict:
+    return {"slug": p.slug, "address": address(p.slug), "meta": p.meta, "body": p.body, "gated": p.gated or None}
+
+
+def page_text(sel) -> str:
+    return "\n\n".join((f"<!-- GATED: DO NOT READ UNLESS {p.gated} -->\n" if p.gated else "")
+                       + f"<!-- pages/{p.slug}.md -->\n" + p.text.rstrip() for p in sel)
+
+
 def cmd_read(args) -> int:
     ensure_repo()
     pages = load_pages()
+    if args.ungated_only:
+        pages = {s: p for s, p in pages.items() if not p.gated}
     missing = [s for s in args.slugs if link_target(s) not in pages]
     if missing:
         raise Usage(f"no such page: {', '.join(missing)}")
     sel = [pages[link_target(s)] for s in args.slugs]
-    out(args, [{"slug": p.slug, "meta": p.meta, "body": p.body, "gated": p.gated or None} for p in sel],
-        "\n\n".join((f"<!-- GATED: DO NOT READ UNLESS {p.gated} -->\n" if p.gated else "")
-                    + f"<!-- pages/{p.slug}.md -->\n" + p.text.rstrip() for p in sel))
+    out(args, [page_json(p) for p in sel], page_text(sel))
     return 0
 
 
-def search(terms: list[str], cwd: Optional[str], gated: bool, limit: int) -> list[dict]:
-    terms = [t.lower() for t in terms if t.strip()]
+def search_strength(text: str, term: str) -> int:
+    """2 for a literal occurrence at identifier boundaries, 1 for a substring, 0 for neither."""
+    path_or_flag = "/" in term or term.startswith("-") or " --" in term
+    def word(c: str) -> bool:
+        return c.isalnum() or c == "_" or path_or_flag and c in "-./"
+
+    pos = text.find(term)
+    found = pos >= 0
+    while pos >= 0:
+        end = pos + len(term)
+        if (pos == 0 or not word(text[pos - 1])) and (end == len(text) or not word(text[end])):
+            return 2
+        pos = text.find(term, pos + 1)
+    return int(found)
+
+
+def search_snippet(page: Page, terms: list[str], phrase: str) -> str:
+    best, snippet = (0, 0, 0), page.summary
+    for line in page.body.splitlines():
+        lower = line.lower()
+        strengths = [search_strength(lower, t) for t in terms]
+        rank = (search_strength(lower, phrase) == 2, strengths.count(2), sum(s > 0 for s in strengths))
+        if rank > best:
+            best, snippet = rank, line
+    return " ".join(snippet.split())[:180] if best != (0, 0, 0) else snippet
+
+
+def dejavu_search(query: str, k: int) -> tuple[list[str], Optional[str]]:
+    """Wiki page slugs `dejavu memory search` ranks for `query` (keyword plus embeddings), best first, and an
+    error text when it could not run. WIKI_DEJAVU names the binary (tests point it at a fake); WIKI_DEJAVU_HOME
+    lets serve-api run dejavu under the server's home while HOME stays the client's."""
+    dj_home = os.environ.get("WIKI_DEJAVU_HOME") or str(HOME)
+    exe = os.environ.get("WIKI_DEJAVU") or shutil.which("dejavu") or str(Path(dj_home) / ".local/bin/dejavu")
+    env = {**os.environ, "HOME": dj_home}
+    try:
+        timeout = float(os.environ.get("WIKI_SEMANTIC_TIMEOUT") or 10)
+    except ValueError:
+        timeout = 10
+    if not 0 < timeout <= 3600:
+        timeout = 10
+    try:
+        r = subprocess.run([exe, "memory", "search", "--json", "-n", str(k), "-q", "--", query],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=env, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return [], "dejavu: timed out"
+    except (OSError, ValueError):
+        return [], "dejavu: could not run"
+    if r.returncode:
+        if r.returncode < 0:
+            return [], "dejavu exited 1"
+        return [], f"dejavu exited {r.returncode}"
+    try:
+        hits = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        hits = None
+    if not isinstance(hits, list):
+        return [], "dejavu: invalid JSON"
+    slugs = [Path(h["name"]).stem for h in hits
+             if isinstance(h, dict) and h.get("source") == "wiki" and isinstance(h.get("name"), str)]
+    return list(dict.fromkeys(s for s in slugs if s)), None
+
+
+RRF_K = 60
+# Words a plain-language query carries that say nothing about which page it wants. Dropping them took
+# keyword search from 35% to 60% hit@1 on model-written questions (`wiki recall-eval`, 2026-12-13).
+SEARCH_STOP = frozenset("""a an and are as at be been but by can could did do does for from has have how i if in
+into is it its of on or our should so than that the their them then there these they this to was we were what when
+where which who why will with would you your about after any all also between both each few more most other over
+same some such through under until up very via""".split())
+
+
+def search_terms(terms: list[str]) -> list[str]:
+    """Query words as search ranks them: lowercased, unique, quotes and trailing ?!,; trimmed, and stop words
+    and one-letter words dropped unless nothing else is left."""
+    clean = list(dict.fromkeys(t for t in (t.strip().lower().strip("\"'").rstrip("?!,;").strip("\"'")
+                                           for t in terms) if t))
+    kept = [t for t in clean if len(w := re.sub(r"\W", "", t)) >= 2 and w not in SEARCH_STOP]
+    return kept or clean
+
+
+def semantic_default() -> bool:
+    return os.environ.get("WIKI_SEMANTIC", "1") != "0"
+
+
+def search(terms: list[str], cwd: Optional[str], gated: bool, limit: int, semantic: Optional[bool] = None,
+           notes: Optional[list[str]] = None, *, semantic_hits: Optional[list[str]] = None,
+           pages: Optional[dict[str, Page]] = None) -> list[dict]:
+    """Ranked hits; `semantic` (default on, WIKI_SEMANTIC=0 turns it off) fuses in dejavu's ranking.
+    `gated` never calls dejavu so gated triggers are never sent to an external embedding API."""
+    raw_query = " ".join(" ".join(terms).lower().split())
+    terms = search_terms(terms)
+    if not terms:
+        return []
     phrase = " ".join(terms)
+    slug_phrase = "-".join(phrase.split())
+    if pages is None:
+        pages = load_pages()
     hits = []
-    for p in load_pages().values():
+    for p in pages.values():
         if (p.gated and not gated) or not in_scope(p, cwd):
             continue
         title, summary, body = p.title.lower(), p.summary.lower(), p.body.lower()
         tags = " ".join(p.tags)
-        matched, score = 0, 0
+        fields = (title, summary, tags, p.slug, body)
+        matched, exact, score = 0, 0, 0
         for t in terms:
             c = (10 * title.count(t) + 6 * summary.count(t) + 5 * (t in tags) + 4 * (t in p.slug)
                  + min(body.count(t), 12))
             matched += c > 0
+            exact += bool(c and any(search_strength(field, t) == 2 for field in fields))
             score += c
         if not matched:
             continue
-        if len(terms) > 1 and phrase in f"{title}\n{summary}\n{body}":
+        phrase_hit = len(terms) > 1 and any(search_strength(field, phrase) == 2 for field in (title, summary, body))
+        if phrase_hit:
             score += 15
-        snippet = next((" ".join(line.split())[:180] for line in p.body.splitlines()
-                        if any(t in line.lower() for t in terms)), p.summary)
-        hits.append({"slug": p.slug, "kind": p.kind, "matched": matched, "score": score, "summary": p.summary,
-                     "snippet": snippet, "gated": p.gated or None})
-    hits.sort(key=lambda h: (-h["matched"], -h["score"], h["slug"]))
-    return hits[:limit]
+        if p.gated:
+            summary = f"DO NOT READ UNLESS {p.gated}"
+        else:
+            summary = p.summary
+        identity = title == phrase or p.slug == slug_phrase
+        hit = {"slug": p.slug, "address": address(p.slug), "kind": p.kind, "matched": matched, "exactMatched": exact,
+               "score": score, "summary": summary, "snippet": summary, "gated": p.gated or None}
+        hits.append(((-identity, -exact, -phrase_hit, -score, -matched, p.slug), hit, p))
+    hits.sort(key=lambda row: row[0])
+    want_semantic = semantic_default() if semantic is None else semantic
+    if want_semantic and gated:
+        if semantic is True and notes is not None:
+            notes.append("semantic search skipped with --gated; keyword ranking only")
+    elif want_semantic:
+        hits = fuse_semantic(hits, raw_query, pages, cwd, max(limit, 10), notes if semantic is True else None,
+                             semantic_hits)
+    result = []
+    for _, hit, p in hits[:limit]:
+        if not hit["gated"]:
+            hit["snippet"] = search_snippet(p, terms, phrase)
+        result.append(hit)
+    return result
+
+
+def fuse_semantic(hits: list, phrase: str, pages: dict[str, Page], cwd: Optional[str], k: int,
+                  notes: Optional[list[str]], semantic_hits: Optional[list[str]]) -> list:
+    """Keyword hits and dejavu's ranking fused by reciprocal rank (1/(60+rank) from each list). dejavu never
+    returns gated pages; its hits outside cwd's scope are dropped. Without dejavu the keyword order stands
+    and `notes` gets the reason."""
+    sem, err = dejavu_search(phrase, k * 2) if semantic_hits is None else (semantic_hits, None)
+    if err:
+        if notes is not None:
+            notes.append(f"semantic search unavailable ({err}); keyword ranking only")
+        return hits
+    sem = [s for s in sem if s in pages and not pages[s].gated and in_scope(pages[s], cwd)]
+    rows = {row[1]["slug"]: row for row in hits}
+    for s in sem:
+        if s not in rows:
+            p = pages[s]
+            rows[s] = (None, {"slug": s, "address": address(s), "kind": p.kind, "matched": 0, "exactMatched": 0,
+                              "score": 0, "summary": p.summary, "snippet": p.summary, "gated": None}, p)
+    kw_rank = {row[1]["slug"]: i for i, row in enumerate(hits, 1)}
+    sem_rank = {s: i for i, s in enumerate(sem, 1)}
+    for s, (_, hit, _) in rows.items():
+        hit["semanticRank"] = sem_rank.get(s)
+
+    def fused(s: str) -> float:
+        return sum(1 / (RRF_K + r[s]) for r in (kw_rank, sem_rank) if s in r)
+
+    return sorted(rows.values(), key=lambda row: (-fused(row[1]["slug"]), kw_rank.get(row[1]["slug"], 10 ** 9),
+                                                  row[1]["slug"]))
 
 
 def cmd_search(args) -> int:
     ensure_repo()
-    hits = search(args.terms, resolve_cwd(args.cwd), args.gated, args.n)
-    out(args, {"terms": args.terms, "hits": hits},
-        "\n".join(f"{h['score']:>4} [[{h['slug']}]] ({h['kind']}) — {h['summary']}\n       {h['snippet']}"
-                  for h in hits) or "no hits")
+    warnings: list[str] = []
+    # Keep the same pages through --read: a sync may replace or gate a hit while dejavu runs.
+    pages = load_pages()
+    hits = search(args.terms, resolve_cwd(args.cwd), args.gated, args.n, semantic=args.semantic, notes=warnings, pages=pages)
+    listing = "\n".join(f"{h['score']:>4} [{h['exactMatched']}/{h['matched']} exact] [[{h['slug']}]] ({h['kind']})"
+                        + (f" ~{h['semanticRank']}" if h.get("semanticRank") else "")
+                        + f" — {h['summary']}\n       {h['snippet']}" for h in hits) or "no hits"
+    listing += "".join(f"\n({w})" for w in warnings)
+    extra = {"warnings": warnings} if warnings else {}
+    if not args.read:
+        out(args, {"terms": args.terms, "hits": hits, **extra}, listing)
+        return 0 if hits else 1
+    # --read N: the top N pages too, as `wiki read` prints them, so search-then-read is one call.
+    # Gated hits are never read here: their trigger decides, through an explicit `wiki read`.
+    sel = [pages[h["slug"]] for h in hits if not h["gated"]][:args.read]
+    skipped = [h["slug"] for h in hits[:args.read] if h["gated"]]
+    note = "".join(f"\n\n(gated [[{s}]] not read: `wiki read {s}` only when the task matches its trigger)" for s in skipped)
+    out(args, {"terms": args.terms, "hits": hits, "pages": [page_json(p) for p in sel], **extra},
+        listing + ("\n\n" + page_text(sel) if sel else "") + note)
     return 0 if hits else 1
 
 
@@ -2095,6 +3084,8 @@ def cmd_backlinks(args) -> int:
     ensure_repo()
     slug = link_target(args.slug)
     pages = load_pages()
+    if args.ungated_only:
+        pages = {s: p for s, p in pages.items() if not p.gated}
     if slug not in pages:
         raise Usage(f"no such page: {slug}")
     back = sorted(p.slug for p in pages.values() if slug in p.links() and p.slug != slug)
@@ -2127,6 +3118,69 @@ def cmd_graph(args) -> int:
     return 0
 
 
+class _StopServing(BaseException):
+    pass
+
+
+def cmd_serve(args) -> int:
+    """Run the local Wikipedia-style WebUI for browsing pages, links, backlinks, search and inbox."""
+    ensure_repo()
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    import serve as wiki_serve
+
+    def _shutdown_sig(_sig, _frame):
+        raise _StopServing
+
+    is_main = threading.current_thread() is threading.main_thread()
+    previous = signal.getsignal(signal.SIGTERM) if is_main else None
+    try:
+        if is_main:
+            signal.signal(signal.SIGTERM, _shutdown_sig)
+        try:
+            server = wiki_serve.create_server(sys.modules[__name__], host=args.host, port=args.port, include_gated=args.gated)
+        except (OSError, OverflowError) as e:
+            raise Usage(f"cannot bind wiki serve: {e}") from e
+        with server:
+            actual_port = server.server_address[1]
+            url_host = "127.0.0.1" if args.host in ("", "0.0.0.0") else args.host
+            url = f"http://{url_host}:{actual_port}"
+            print(f"wiki serve: {url} (gated: {'shown' if args.gated else 'hidden'}, Ctrl-C to stop)", flush=True)
+            if args.open:
+                import webbrowser
+                webbrowser.open(url)
+            server.serve_forever()
+    except (KeyboardInterrupt, _StopServing):
+        pass
+    finally:
+        if is_main:
+            signal.signal(signal.SIGTERM, previous)
+    return 0
+
+
+def cmd_tui(args) -> int:
+    """Launch the native Rust Ratatui wiki browser (`wiki-tui`)."""
+    ensure_repo()
+    candidates = [
+        shutil.which("wiki-tui"),
+        str(CODE / "tui/target/release/wiki-tui"),
+    ]
+    exe = next((c for c in candidates if c and Path(c).is_file() and os.access(c, os.X_OK)), None)
+    if not exe:
+        raise Usage(f"wiki-tui binary not found; build it with `make tui` in {CODE} (needs cargo)")
+    argv = [exe, "--wiki-home", str(WIKI)]
+    if args.page:
+        argv += ["--page", link_target(args.page)]
+    if args.gated:
+        argv.append("--gated")
+    if args.theme:
+        argv += ["--theme", args.theme]
+    try:
+        os.execv(exe, argv)
+    except OSError as e:
+        raise RuntimeError(f"cannot launch {exe}: {e}") from e
+
+
 def cmd_log(args) -> int:
     ensure_repo()
     entries, cur = [], None
@@ -2146,6 +3200,7 @@ def cmd_log(args) -> int:
 def cmd_lint(args) -> int:
     ensure_repo()
     if args.fix:
+        require_writer("wiki lint --fix")
         with Lock():
             changed = fix_pages()
             reindexed = write_index()
@@ -2163,9 +3218,18 @@ def cmd_lint(args) -> int:
 
 
 def resolve_ref(ref: str) -> str:
+    if re.fullmatch(r"dream-\d{4}-\d{2}-\d{2}-[0-9a-f]{16}", ref):
+        commits = git("log", "--fixed-strings", f"--grep=Wiki-Operation: {ref}",
+                      "--format=%H%x00%(trailers:key=Wiki-Operation,valueonly,separator=%x00)", "HEAD").stdout
+        matches = [fields[0] for row in commits.splitlines() if ref in (fields := row.split("\0"))[1:]]
+        if len(matches) > 1:
+            raise Usage(f"ambiguous wiki operation {ref!r}")
+        if not matches:
+            raise Usage(f"unknown wiki operation {ref!r}")
+        return matches[0]
     if ref == "last":
         ref = "HEAD"
-    r = git("rev-parse", "--verify", "--quiet", ref + "^{commit}", check=False)
+    r = git("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", check=False)
     if r.returncode:
         raise Usage(f"unknown ref {ref!r}")
     return r.stdout.strip()
@@ -2198,61 +3262,590 @@ def cmd_diff(args) -> int:
     return 0
 
 
+@contextlib.contextmanager
+def undo_parent(path: str, create: bool = False):
+    """Open each directory without following symlinks; pin the parent for the subsequent write."""
+    parts = path.split("/")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(WIKI, flags)
+    try:
+        for part in parts[:-1]:
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, dir_fd=fd)
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def undo_file_at(parent: int, name: str) -> tuple[str, str]:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        return "000000", ""
+    with os.fdopen(fd, "rb") as f:
+        mode = os.fstat(f.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise OSError("not a regular file")
+        result = subprocess.run(["git", "-C", str(WIKI), "hash-object", "--stdin"], stdin=f,
+                                capture_output=True, check=True, text=True)
+        return ("100755" if mode & stat.S_IXUSR else "100644"), result.stdout.strip()
+
+
+def restore_undo_file(entry: dict) -> Optional[str]:
+    path = entry["path"]
+    recreate = entry["blob"] is not None or "content" in entry
+    try:
+        with undo_parent(path, create=recreate) as (parent, name):
+            if undo_file_at(parent, name) != entry["expected"]:
+                return "changed after undo was planned"
+            if not recreate:
+                os.unlink(name, dir_fd=parent)
+                return None
+            blob = entry["content"] if "content" in entry else git_bytes("cat-file", "blob", entry["blob"])
+            if blob is None:
+                raise RuntimeError(f"could not read undo blob for {path}")
+            tmp = f".wiki-undo-{secrets.token_hex(8)}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(blob)
+                    if entry["mode"] == "100755":
+                        os.fchmod(f.fileno(), os.fstat(f.fileno()).st_mode | stat.S_IXUSR)
+                os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                try:
+                    os.unlink(tmp, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        return "unsafe or inaccessible path (symlink or type change)"
+    return None
+
+
+def redirect_undo_entry(delta: dict, keys: set[str]) -> Optional[dict]:
+    if not keys:
+        return None
+    before = delta["before"]
+    effective = dict(delta["current"])
+    for slug in keys:
+        if slug in before:
+            effective[slug] = before[slug]
+        else:
+            del effective[slug]
+    expected = delta["expected"]
+    action = ("recreate" if expected[0] == "000000" else "revert") if effective else "delete"
+    entry = {"path": PAGE_REDIRECTS, "action": action, "blob": None, "mode": "100644", "expected": expected,
+             "redirects": sorted(keys)}
+    if effective:
+        if effective == before and delta["before_blob"]:
+            entry["blob"] = delta["before_blob"]
+        else:
+            entry["content"] = (json.dumps(effective, indent=2, sort_keys=True) + "\n").encode()
+    return entry
+
+
 def plan_undo(sha_: str) -> dict:
     if git("rev-parse", "--verify", "--quiet", sha_ + "^", check=False).returncode:
         raise Usage("refusing to undo the root commit")
-    rows = git("diff-tree", "--no-commit-id", "--name-status", "-r", "--no-renames", sha_).stdout.splitlines()
+    rows = git("diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "-z", "-r", "--no-renames", sha_).stdout.split("\0")
+    staged = set(git("diff", "--cached", "--name-only", "--no-renames", "-z").stdout.split("\0"))
     files, conflicts = [], []
-    for row in rows:
-        status, path = row.split("\t", 1)
+    redirects = None
+    changes = {}
+    for row, path in zip(rows[::2], rows[1::2]):
+        old_mode, at_mode, old_blob, at_blob, status = row[1:].split()
+        changes[path] = status
         if path in ("index.md", "log.md"):
             continue  # generated / append-only: regenerated and appended instead
-        at = git("rev-parse", "--verify", "--quiet", f"{sha_}:{path}", check=False).stdout.strip() or None
-        f = WIKI / path
-        cur = git("hash-object", str(f)).stdout.strip() if f.is_file() else None
+        if path in staged:
+            conflicts.append({"path": path, "reason": "has staged changes"})
+            continue
+        if any(mode not in ("000000", "100644", "100755") for mode in (old_mode, at_mode)):
+            conflicts.append({"path": path, "reason": "undo only restores regular files"})
+            continue
+        at = (at_mode, at_blob if at_mode != "000000" else "")
+        try:
+            with undo_parent(path) as (parent, name):
+                cur = undo_file_at(parent, name)
+        except FileNotFoundError:
+            cur = ("000000", "")
+        except OSError:
+            conflicts.append({"path": path, "reason": "unsafe or inaccessible path (symlink or type change)"})
+            continue
+        if path == PAGE_REDIRECTS:
+            head = git("ls-tree", "HEAD", "--", path).stdout.split()
+            expected = (head[0], head[2]) if head else ("000000", "")
+            if cur != expected:
+                conflicts.append({"path": path, "reason": "has uncommitted changes"})
+                continue
+            if not head and git("check-ignore", "-q", "--", path, check=False).returncode != 1:
+                conflicts.append({"path": path, "reason": "registry path is ignored or cannot be versioned"})
+                continue
+            prior = old_blob if old_mode != "000000" else None
+            redirects = {"before": parse_page_redirects(git_bytes("cat-file", "blob", prior)) if prior else {},
+                         "after": parse_page_redirects(git_bytes("cat-file", "blob", at_blob)) if at[1] else {},
+                         "current": committed_page_redirects(), "before_blob": prior, "expected": expected}
+            continue
         if cur != at:
             conflicts.append({"path": path, "reason": "changed after this commit; see `wiki history`"})
             continue
-        before = git("rev-parse", "--verify", "--quiet", f"{sha_}^:{path}", check=False).stdout.strip() or None
-        files.append({"path": path, "action": {"A": "delete", "D": "recreate"}.get(status[:1], "revert"),
-                      "blob": before})
-    return {"commit": sha_, "files": files, "conflicts": conflicts}
+        files.append({"path": path, "action": {"A": "delete", "D": "recreate"}.get(status, "revert"),
+                      "blob": old_blob if old_mode != "000000" else None, "mode": old_mode, "expected": at})
+    return {"commit": sha_, "files": files, "conflicts": conflicts, "redirect_plan": redirects, "changes": changes}
+
+def historical_ack_proofs(sha_: str, changes: dict[str, str]) -> dict[str, dict[str, str]]:
+    proofs = {}
+    for line in git("show", "-s", "--format=%b", sha_).stdout.splitlines():
+        if not line.startswith("Wiki-Proof: "):
+            continue
+        try:
+            name, pages = json.loads(line[len("Wiki-Proof: "):])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(name, str) and f"inbox/{name}" in changes and isinstance(pages, dict):
+            proofs[name] = {p: h for p, h in pages.items() if re.fullmatch(r"pages/[a-z0-9-]+\.md", p) and isinstance(h, str)}
+    snapshots = {}
+    for path, status in changes.items():
+        if Path(path).parent != Path("inbox") or status not in ("A", "D"):
+            continue
+        name = Path(path).name
+        if name not in proofs:
+            ref = sha_ + "^" if status == "A" else sha_
+            if ref not in snapshots:
+                snapshots[ref] = committed_pages(ref)
+            proofs[name] = {f"pages/{p.slug}.md": proof_digest(p) for p in snapshots[ref].values()
+                            if f"pages/{p.slug}.md" in changes and f"note/{name}" in p.sources}
+    return proofs
+
+
+def validate_redo_notes(files: list[dict], routes: dict[str, str], proofs: dict[str, dict[str, str]],
+                        changing_pages: set[str]) -> dict[str, set[str]]:
+    """A previous receipt is a search hint, not permission to unlink a restored note."""
+    consuming = [f for f in files if f["action"] == "delete" and Path(f["path"]).parent == Path("inbox")]
+    if not consuming:
+        return {}
+    pages, writes, deleted, inbox, requested, eligible = committed_pages(), {}, set(), {}, [], {}
+    for f in files:
+        path = WIKI / f["path"]
+        if path.parent == PAGES:
+            if f["blob"] is None:
+                pages.pop(path.stem, None)
+                deleted.add(path.stem)
+            else:
+                text = git_bytes("cat-file", "blob", f["blob"]).decode(errors="replace")
+                pages[path.stem] = writes[path.stem] = Page(path, text)
+        elif path.parent == INBOX and f["blob"] is not None:
+            inbox[path.name] = read_note(path, git_bytes("cat-file", "blob", f["blob"]).decode(errors="replace"))
+    for f in consuming:
+        path = WIKI / f["path"]
+        note = read_note(path, git_bytes("cat-file", "blob", f["expected"][1]).decode(errors="replace"))
+        slug = note["page"]
+        if note["kind"] is NoteKind.PAGE and isinstance(slug, str):
+            seen = set()
+            while slug not in pages and slug in routes and slug not in seen:
+                seen.add(slug)
+                slug = routes[slug]
+            note["page"] = slug
+        requested.append(note)
+        candidates = proofs.get(path.name, {})
+        eligible[path.name] = {p.slug for p in pages.values() if not page_errors(p) and f"note/{path.name}" in p.sources
+                               and (str(p.path.relative_to(WIKI)) not in changing_pages or p.slug in writes)
+                               and (proof_digest(p) == candidates.get(f"pages/{p.slug}.md")
+                                    or quotes_fact(p, note["body"]))}
+    return validate_acknowledgements(requested, pages, writes, deleted, inbox, eligible)
+
+
+def history_note_dependencies(sha_: str, changes: dict[str, str]) -> list[set[str]]:
+    links = []
+    for line in git("show", "-s", "--format=%b", sha_).stdout.splitlines():
+        if line.startswith("Wiki-Unit: "):
+            try:
+                members = json.loads(line[len("Wiki-Unit: "):])
+                if isinstance(members, list) and all(isinstance(p, str) for p in members):
+                    links.append(set(members) & changes.keys())
+            except ValueError:
+                continue
+    recorded = {p for link in links for p in link}
+    pages = [p for p in changes if Path(p).parent == Path("pages")]
+    cited = {}
+    for path, status in changes.items():
+        if path in recorded or status not in ("A", "D") or Path(path).parent != Path("inbox"):
+            continue
+        where, receipt = (sha_ + "^", sha_) if status == "D" else (sha_, sha_ + "^")
+        raw = git_bytes("show", f"{where}:{path}")
+        if raw is None:
+            continue
+        if receipt not in cited:
+            cited[receipt] = {}
+            for p in pages:
+                text = git_bytes("show", f"{receipt}:{p}")
+                if text is not None:
+                    for source in Page(WIKI / p, text.decode(errors="replace")).sources:
+                        cited[receipt].setdefault(source, set()).add(p)
+        note = read_note(WIKI / path, raw.decode(errors="replace"))
+        evidence = cited[receipt].get(f"note/{Path(path).name}", set()) | done_dependencies(note)
+        if evidence:
+            links.append({path, *evidence})
+    return links
+
+
+
+def undo_dependency_units(sha_: str, files: list[dict], changes: dict[str, str], registry: Optional[dict],
+                          conflicts: list[dict], proofs: dict[str, dict[str, str]]) -> list[tuple[list[dict], set[str]]]:
+    """Undo and redo share the same units. Changes to a shared survivor join sources in one unit."""
+    pages = {p: s for p, s in changes.items() if Path(p).parent == Path("pages") and p.endswith(".md")}
+    links = history_note_dependencies(sha_, changes) if any(p.startswith("inbox/") for p in changes) else []
+    links.extend({f"inbox/{name}", *pages} for name, pages in proofs.items())
+    if not pages and registry is None and not links:
+        return [([f], set()) for f in files]
+    before = registry["before"] if registry else committed_page_redirects(sha_ + "^")
+    after = registry["after"] if registry else committed_page_redirects(sha_)
+    current = registry["current"] if registry else committed_page_redirects()
+    merges = {}
+    for path, status in pages.items():
+        slug = Path(path).stem
+        target = (before if status == "A" else after if status == "D" else {}).get(slug)
+        if not target:
+            continue
+        survivor = f"pages/{target}.md"
+        merges[path] = (slug, survivor)
+        links.append({path, survivor})
+    paths_to_undo = {p for p in changes if p not in ("index.md", "log.md", PAGE_REDIRECTS)}
+    units = dependency_units(paths_to_undo, links)
+    planned = {f["path"]: f for f in files}
+    sources = {slug for slug, _ in merges.values()}
+    tracked = tree_pages() if current else set()
+    ready = []
+    for paths in units:
+        if len(paths) == 1 and not (paths & merges.keys()) and not paths <= planned.keys():
+            continue  # the ordinary per-file conflict was already reported
+        keys, blocked = set(), paths - planned.keys()
+        linked_merges = [merges[p] for p in sorted(paths & merges.keys())]
+        for slug, survivor in linked_merges:
+            wanted, found = before.get(slug), current.get(slug)
+            if wanted != found:
+                if registry and found == after.get(slug):
+                    keys.add(slug)
+                else:
+                    blocked.add(PAGE_REDIRECTS)
+            if survivor not in pages and (git("status", "--porcelain", "--", survivor).stdout
+                                          or git("diff", "--quiet", sha_, "HEAD", "--", survivor, check=False).returncode):
+                blocked.add(survivor)
+        for path in paths & planned.keys():
+            if planned[path]["action"] == "delete" and Path(path).stem not in before:
+                slug = Path(path).stem
+                if any(to == slug and f"pages/{src}.md" not in tracked | paths for src, to in current.items()):
+                    blocked.add(path)
+        if blocked:
+            name = "merge " + ", ".join(slug for slug, _ in linked_merges) if linked_merges else "dependency unit"
+            reason = f"{name} skipped; conflicts: {', '.join(sorted(blocked))}"
+            conflicts.extend({"path": p, "reason": reason} for p in sorted(paths))
+        else:
+            members = [f for f in files if f["path"] in paths]
+            routes = {**current, **{key: before[key] for key in keys if key in before}}
+            for key in keys - before.keys():
+                routes.pop(key, None)
+            valid = validate_redo_notes(members, routes, proofs, pages.keys())
+            missing = [f["path"] for f in members if f["action"] == "delete" and f["path"].startswith("inbox/")
+                       and Path(f["path"]).name not in valid]
+            if missing:
+                reason = "dependency unit skipped; no valid fold proof for " + ", ".join(missing)
+                conflicts.extend({"path": p, "reason": reason} for p in sorted(paths))
+            else:
+                ready.append((members, keys))
+    for slug in sorted((before.keys() | after.keys()) - sources):
+        if before.get(slug) != after.get(slug) and current.get(slug) != before.get(slug):
+            conflicts.append({"path": PAGE_REDIRECTS, "reason": f"redirect for {slug} has no paired source page change"})
+    return ready
+
+
+def rollback_undo_unit(files: list[dict]) -> None:
+    for f in reversed(files):
+        mode, blob = f["expected"]
+        at = (f["mode"], f["blob"] or "")
+        if "content" in f:
+            digest = subprocess.run(["git", "-C", str(WIKI), "hash-object", "--stdin"], input=f["content"],
+                                    capture_output=True, check=True).stdout.decode().strip()
+            at = (f["mode"], digest)
+        if error := restore_undo_file({"path": f["path"], "mode": mode, "blob": blob or None, "expected": at}):
+            raise RuntimeError(f"cannot roll back undo of {f['path']}: {error}")
+
+
+def apply_undo_unit(files: list[dict], conflicts: list[dict]) -> bool:
+    applied = []
+    for f in files:
+        if error := restore_undo_file(f):
+            rollback_undo_unit(applied)
+            conflicts.append({"path": f["path"], "reason": error})
+            conflicts.extend({"path": other["path"], "reason": f"dependency unit blocked by {f['path']}"}
+                             for other in files if other is not f)
+            return False
+        applied.append(f)
+    return True
+
+
+
+@store_write
+def apply_dependency_units(units, build_registry, conflicts: list[dict], dry_run: bool = False):
+    applied = [(files, keys) for files, keys in units if dry_run or apply_undo_unit(files, conflicts)]
+    keys = {key for _, changed in applied for key in changed}
+    registry = build_registry(keys) if keys else None
+    if registry and not dry_run and (error := restore_undo_file(registry)):
+        conflicts.append({"path": PAGE_REDIRECTS, "reason": error})
+        for files, changed in reversed(applied):
+            if changed:
+                rollback_undo_unit(files)
+                conflicts.extend({"path": f["path"], "reason": f"dependency unit blocked by {PAGE_REDIRECTS}"} for f in files)
+        applied = [(files, changed) for files, changed in applied if not changed]
+        registry = None
+    return [{f["path"] for f in files} for files, _ in applied], registry
+
+
+def promotion_change(path: str, content: Optional[bytes]) -> dict:
+    row = git("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", path).stdout
+    if row and not row.startswith(("100644 blob ", "100755 blob ")):
+        raise PromotionRejected(f"not a regular tracked file: {path}")
+    expected = (row.split()[0], row.split()[2]) if row else ("000000", "")
+    if content is None and not row:
+        raise PromotionRejected(f"cannot consume unversioned file: {path}")
+    entry = {"path": path, "blob": None, "mode": "000000", "expected": expected}
+    if content is not None:
+        entry.update(content=content, mode="100755" if expected[0] == "100755" else "100644")
+    return entry
+
+
+@store_write
+def promote_dependency_units(writes: dict[str, bytes], removed: set[str], links: list[set[str]],
+                             destinations: dict[str, str], guard=None):
+    base = json.loads(prepare_page_redirects({})) if destinations else None
+    registry = promotion_change(PAGE_REDIRECTS, b"") if destinations else None
+    merge_links = [{f"pages/{s}.md", f"pages/{to}.md"} for s, to in destinations.items()]
+    units, conflicts = [], []
+    for paths in dependency_units(writes.keys() | removed, [*links, *merge_links]):
+        keys = {s for s in destinations if f"pages/{s}.md" in paths}
+        try:
+            files = [promotion_change(p, writes.get(p)) for p in sorted(paths, key=lambda p: (p in removed, p))]
+            if guard:
+                guard(paths)
+            inbox = sorted(p for p in paths & removed if p.startswith("inbox/"))
+            if inbox and git("--literal-pathspecs", "status", "--porcelain", "--", *inbox).stdout:
+                raise PromotionRejected(f"fold inputs changed: {', '.join(inbox)}")
+        except (OSError, PromotionRejected) as exc:
+            conflicts.append({"path": ", ".join(sorted(paths)), "reason": str(exc)})
+        else:
+            units.append((files, keys))
+
+    def make_registry(keys):
+        entries = {**base, **{k: destinations[k] for k in keys}}
+        return {**registry, "content": (json.dumps(entries, indent=2, sort_keys=True) + "\n").encode()}
+
+    applied, registry = apply_dependency_units(units, make_registry, conflicts)
+    return {p for unit in applied for p in unit}, applied, conflicts
 
 
 def cmd_undo(args) -> int:
     ensure_repo()
-    sha_ = resolve_ref(args.ref)
-    subject = git("show", "-s", "--format=%s", sha_).stdout.strip()
-    plan = plan_undo(sha_)
-    head = f"undo {sha_[:7]} ({subject})"
-    lines = [f"  {f['action']:<8} {f['path']}" for f in plan["files"]] + \
-            [f"  CONFLICT {c['path']}: {c['reason']}" for c in plan["conflicts"]]
-    data = {"undo": sha_, "subject": subject, "dryRun": args.dry_run, **plan, "result": None}
-    if args.dry_run or not plan["files"]:
-        out(args, data, "\n".join([head + (" [dry run]" if args.dry_run else ": nothing to do"), *lines]))
-        return 3 if plan["conflicts"] else 0
-    with Lock():
+    if not args.dry_run:
+        require_writer("wiki undo")
+    new = None
+    with contextlib.nullcontext() if args.dry_run else Lock():
+        sha_ = resolve_ref(args.ref)
+        subject = git("show", "-s", "--format=%s", sha_).stdout.strip()
         plan = plan_undo(sha_)
-        for f in plan["files"]:
-            dst = WIKI / f["path"]
-            if f["blob"] is None:
-                dst.unlink(missing_ok=True)
-            else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(git_bytes("cat-file", "blob", f["blob"]) or b"")
-        append_log("undo", f"{sha_[:7]} {subject}", [f"{f['action']} {f['path']}" for f in plan["files"]]
-                   + [f"conflict (kept) {c['path']}" for c in plan["conflicts"]])
-        new = commit(f"undo {sha_[:7]}: {subject}")
-    data.update(plan, result={"commit": new})
-    out(args, data, "\n".join([head, *lines, f"commit {new[:7] if new else '(none)'}"]))
+        redirects = plan.pop("redirect_plan")
+        changes = plan.pop("changes")
+        proofs = historical_ack_proofs(sha_, changes) if any(p.startswith("inbox/") for p in changes) else {}
+        units = undo_dependency_units(sha_, plan["files"], changes, redirects, plan["conflicts"], proofs)
+        if not args.dry_run and units and git("status", "--porcelain", "--", "index.md", "log.md").stdout:
+            raise RuntimeError("undo cannot update index.md or log.md with uncommitted edits")
+        applied, registry = apply_dependency_units(units, lambda keys: redirect_undo_entry(redirects, keys),
+                                                   plan["conflicts"], args.dry_run)
+        paths = {p for unit in applied for p in unit}
+        plan["files"] = [f for f in plan["files"] if f["path"] in paths]
+        if registry:
+            plan["files"].append(registry)
+        if plan["files"] and not args.dry_run:
+            append_log("undo", f"{sha_[:7]} {subject}", [f"{f['action']} {f['path']}" for f in plan["files"]]
+                       + [f"conflict (kept) {c['path']}" for c in plan["conflicts"]])
+            new = commit_paths(f"undo {sha_[:7]}: {subject}", [f["path"] for f in plan["files"]], metadata=True,
+                               units=applied, proofs={n: p for n, p in proofs.items() if f"inbox/{n}" in paths})
+    for f in plan["files"]:
+        del f["expected"], f["mode"]
+        f.pop("content", None)
+    head = f"undo {sha_[:7]} ({subject})"
+    if args.dry_run:
+        head += " [dry run]"
+    elif not plan["files"]:
+        head += ": nothing to do"
+    lines = [f"  {f['action']:<8} {f['path']}" for f in plan["files"]]
+    lines.extend(f"  CONFLICT {c['path']}: {c['reason']}" for c in plan["conflicts"])
+    if new:
+        lines.append(f"commit {new[:7]}")
+    data = {"undo": sha_, "subject": subject, "dryRun": args.dry_run, **plan, "result": {"commit": new} if new else None}
+    out(args, data, "\n".join([head, *lines]))
     return 3 if plan["conflicts"] else 0
 
 
-def check_work(work: Path) -> dict:
+# ---- fact preservation: a fold may move or reword a fact, never lose it ---------------------------
+
+FACT_BASELINE = "fact-baseline.json"
+SUPERSEDED = "superseded.json"
+
+
+def fact_lib():
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    import notes_audit
+    return notes_audit
+
+
+def note_facts(text: str) -> list[str]:
+    """Distinctive tokens of an agent note (code spans, paths, numbers, dates, identifiers), its own date aside."""
+    meta, body, _ = parse_frontmatter(text)
+    created = str(meta.get("created") or "")[:10]
+    return sorted(t for t in fact_lib().fact_tokens(f"{meta.get('title') or ''}\n{body}") if t != created)
+
+
+def write_fact_baseline(work: Path, pages: dict[str, Page], notes: dict[str, str]) -> None:
+    """The facts each page and each agent note holds as a run starts, for `_check` to compare against."""
+    tokens = fact_lib().fact_tokens
+    data = {"pages": {s: sorted(tokens(p.body)) for s, p in pages.items()},
+            "notes": {n: note_facts(t) for n, t in notes.items() if n.startswith(NOTE_PREFIX)
+                      and note_kind(n, t, *parse_frontmatter(t)[:2]) in (NoteKind.PLAIN, NoteKind.PAGE)}}
+    (work / FACT_BASELINE).write_text(json.dumps(data))
+
+
+def load_fact_baseline(work: Path) -> dict:
+    path = work / FACT_BASELINE
+    try:
+        data = json.loads(path.read_text()) if plain_file(path) else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {group: {k: v for k, v in rows.items()
+                    if isinstance(v, list) and all(isinstance(f, str) and f for f in v)}
+            for group in ("pages", "notes") if isinstance(rows := data.get(group), dict)}
+
+
+class FactIndex:
+    """Every fact token and the flattened text of a set of pages: is a fact anywhere in them?"""
+
+    def __init__(self, pages: dict[str, Page]):
+        lib = fact_lib()
+        bodies = [f"{p.title}\n{p.summary}\n{p.body}" for p in pages.values() if not p.gated]
+        self.tokens = set().union(*(lib.fact_tokens(body) for body in bodies))
+        self.flat = "\n".join(lib.flat(body) for body in bodies)
+
+    def has(self, fact: str) -> bool:
+        return fact in self.tokens or (fact in self.flat
+                                       and re.search(rf"(?<!\w){re.escape(fact)}(?!\w)", self.flat) is not None)
+
+
+def fact_dependencies(work: Path, baseline: dict, stable: dict[str, Page], writes: dict[str, Page],
+                      deleted: set[str], consumed: dict) -> list[set[str]]:
+    """Validate the pages eligible for promotion and make fact transfers atomic."""
+    old = baseline.get("pages", {})
+    origins = {f"pages/{s}": old.get(s, ()) for s in sorted(writes.keys() | deleted)}
+    origins.update({n: baseline.get("notes", {}).get(n, ()) for n in sorted(consumed)})
+    stable_index = FactIndex(stable)
+    changed = {f"pages/{s}": FactIndex({s: p}) for s, p in sorted(writes.items()) if not p.gated}
+    gone = superseded_facts(work)
+    links = []
+    providers = {}
+    for origin, facts in origins.items():
+        for fact in facts:
+            if (origin in changed and changed[origin].has(fact)) or fact in gone.get(origin, ()):
+                continue
+            if fact not in providers:
+                providers[fact] = "" if stable_index.has(fact) else next(
+                    (path for path, index in changed.items() if index.has(fact)), None)
+            target = providers[fact]
+            if target is None:
+                raise PromotionRejected(f"lost fact of {origin}: {fact} (restore it or list it in {SUPERSEDED})")
+            if target:
+                links.append({origin + ".md" if origin.startswith("pages/") else f"inbox/{origin}", target + ".md"})
+    return links
+
+
+def superseded_facts(work: Path) -> dict[str, set[str]]:
+    """`superseded.json` in a scratch dir: {"<note file>" or "pages/<slug>": [facts dropped on purpose]}."""
+    path = work / SUPERSEDED
+    try:
+        data = json.loads(path.read_text()) if plain_file(path) else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: {fact_lib().flat(t) for t in v if isinstance(t, str)} for k, v in data.items() if isinstance(v, list)}
+
+
+def lost_facts(work: Path, notes: dict[str, list[str]], index: Optional[FactIndex] = None,
+               page_facts: Optional[dict[str, list[str]]] = None) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """({note file: facts}, {page slug: facts}) that left the scratch wiki: a note the run removed from the
+    inbox whose facts no page holds, and a page's old facts that are now nowhere, minus what superseded.json
+    lists. A note still in the inbox has lost nothing."""
+    index = index or FactIndex(load_pages(work / "wiki/pages"))
+    gone = superseded_facts(work)
+    inbox = work / "wiki/inbox"
+    by_note = {}
+    for name, facts in notes.items():
+        if (inbox / name).exists():
+            continue
+        if missing := [f for f in facts if f not in gone.get(name, ()) and not index.has(f)]:
+            by_note[name] = missing
+    by_page = {}
+    for slug, facts in (page_facts or {}).items():
+        if missing := [f for f in facts if f not in gone.get(f"pages/{slug}", ()) and not index.has(f)]:
+            by_page[slug] = missing
+    return by_note, by_page
+
+
+def keep_lost_notes(work: Path, notes: list[dict], blobs: dict[str, bytes]) -> list[str]:
+    """After a fold: a note the model cited but whose facts no page holds is appended verbatim, as `wiki note
+    --page` would, to the page that cites it, in the scratch copy. The note's facts survive even when a pass
+    condenses it away. Uncited notes are skipped so the acknowledgement check keeps them in the inbox."""
+    facts = {n["file"]: note_facts(blobs[n["file"]].decode(errors="replace")) for n in notes
+             if n["file"].startswith(NOTE_PREFIX) and n["kind"] in (NoteKind.PLAIN, NoteKind.PAGE)
+             and n["file"] in blobs}
+    pages = load_pages(work / "wiki/pages")
+    lost, _ = lost_facts(work, facts, FactIndex(pages))
+    kept = []
+    for name in sorted(lost):
+        n = next(n for n in notes if n["file"] == name)
+        cite = f"note/{name}"
+        if n["kind"] is NoteKind.PAGE:
+            named = n.get("page")
+            slug = named if isinstance(named, str) and named in pages and cite in pages[named].sources else None
+        else:
+            slug = next((s for s, p in sorted(pages.items()) if cite in p.sources), None)
+        if slug is None or pages[slug].gated:
+            continue  # never cited on its target page: the acknowledgement check keeps the note in the inbox
+        meta, body, _ = parse_frontmatter(blobs[name].decode(errors="replace"))
+        p = pages[slug]
+        pm = dict(p.meta)
+        pm["sources"] = list(dict.fromkeys([*p.sources, cite]))
+        entry = f"\n## {meta.get('title') or Path(name).stem} ({str(meta.get('created') or today())[:10]})\n\n{body.strip()}\n"
+        text = dump_frontmatter(pm) + p.body.rstrip("\n") + "\n" + entry
+        p.path.write_text(text)
+        pages[slug] = Page(p.path, text)
+        kept.append(name)
+    return kept
+
+
+def check_work(work: Path, fact_baseline: Optional[dict] = None) -> dict:
     """`_check` on a scratch dir: {problems, uncovered (staged sources no page or note in it lists)}.
     Import batches call it in-process after a run; the model runs it through `wiki _check`."""
     pages = load_pages(work / "wiki/pages")
     live_gated = {s for s, p in load_pages().items() if p.gated}
+    is_gated = live_gated.__contains__
     problems, uncovered = [], []
     src = sorted(str(f.relative_to(work / "src")) for f in (work / "src").rglob("*.md")
                  if f.name != "MEMORY.md") if (work / "src").exists() else []
@@ -2266,10 +3859,19 @@ def check_work(work: Path) -> dict:
         for e in page_errors(p):
             problems.append(f"frontmatter {p.slug}: {e}")
         for t in p.links():
-            if t not in pages and t not in live_gated:
+            if t not in pages and not is_gated(t):
                 problems.append(f"dangling link [[{t}]] in {p.slug}")
         if len(p.text) > OVERSIZE:
             problems.append(f"oversize {p.slug}: {len(p.text)} chars (split it)")
+    baseline = load_fact_baseline(work) if fact_baseline is None else fact_baseline
+    if baseline:
+        by_note, by_page = lost_facts(work, baseline.get("notes", {}), FactIndex(pages), baseline.get("pages", {}))
+        for name, facts in sorted(by_note.items()):
+            problems.append(f"lost facts of inbox/{name}: {', '.join(facts[:12])}{' …' if len(facts) > 12 else ''} "
+                            f"(put them on a page, or list them under \"{name}\" in {SUPERSEDED} when outdated)")
+        for slug, facts in sorted(by_page.items()):
+            problems.append(f"lost facts of pages/{slug}: {', '.join(facts[:12])}{' …' if len(facts) > 12 else ''} "
+                            f"(restore them, or list them under \"pages/{slug}\" in {SUPERSEDED} when outdated)")
     return {"problems": problems, "uncovered": uncovered}
 
 
@@ -2314,7 +3916,7 @@ def plan_states(plan: list[dict], projects: list[dict]) -> tuple[list[dict], dic
 
 def cmd_import(args) -> int:
     if not (args.report or args.dry_run or args.mark_ingested):
-        model_host_check()
+        require_writer("wiki import")
     if args.report:
         ensure_repo()
         cov = coverage()
@@ -2402,7 +4004,7 @@ def cmd_import(args) -> int:
                 results += rs
         results = [r for r in results if r is not None]  # None: not started after a provider limit
         if not LIMIT.is_set():
-            results += merge_rounds()
+            results.extend(merge_rounds()[0])
         res = lint(load_pages())
         if not LIMIT.is_set() and (res["dangling"] or res["orphans"] or res["duplicateTitles"] or res["oversize"]):
             if len(res["dangling"]) + len(res["orphans"]) + len(res["duplicateTitles"]) + len(res["oversize"]) >= 5:
@@ -2435,7 +4037,9 @@ def recent_sessions(since: float, dirs: tuple[str, ...]) -> list[dict]:
     found = []
     # Top-level sessions only: omp and Claude Code keep subagent transcripts one directory deeper.
     sources = [("omp", p) for p in OMP_SESSIONS.glob("*/*.jsonl")] + \
-              [("claude", p) for p in PROJECTS.glob("*/*.jsonl")]
+              [("claude", p) for p in PROJECTS.glob("*/*.jsonl")] + \
+              [("droid", p) for p in DROID_SESSIONS.glob("*/*.jsonl")] + \
+              [("codex", p) for p in CODEX_SESSIONS.glob("*/*/*/rollout-*.jsonl")]
     for agent, p in sources:
         try:
             st = p.stat()
@@ -2457,7 +4061,7 @@ def dream_manifest(since: float, sessions: Optional[list[dict]] = None) -> tuple
     dirs = excluded_dirs()
     sessions = recent_sessions(since, dirs) if sessions is None else sessions
     pages = load_pages()
-    parts = [f"Agent sessions written since {datetime.fromtimestamp(since):%Y-%m-%d %H:%M} "
+    parts = [f"omp, Claude Code, Droid and Codex sessions written since {datetime.fromtimestamp(since):%Y-%m-%d %H:%M} "
              f"({len(sessions)} top-level; /tmp smoke sessions excluded):"]
     cwd = None
     for s in sessions:
@@ -2474,80 +4078,438 @@ def dream_manifest(since: float, sessions: Optional[list[dict]] = None) -> tuple
     return "\n".join(parts), sessions
 
 
-def cmd_note(args) -> int:
-    """Save one fact for later folding. No model, no git: an atomic file write that is safe in parallel."""
-    ensure_repo()
-    if args.type not in NOTE_TYPES:
+def new_note(title: str, type_: str, body: str, cwd: Optional[str], gated: Optional[str] = None) -> tuple[str, dict, str]:
+    """Check and redact one note: its inbox/ file name, frontmatter and body."""
+    if type_ not in NOTE_TYPES:
         raise Usage(f"--type must be one of {', '.join(NOTE_TYPES)}")
-    body = args.body if args.body is not None else sys.stdin.read()
-    body = SECRET.sub("[REDACTED-SECRET]", body).strip()
-    title = SECRET.sub("[REDACTED-SECRET]", " ".join(args.title.split()))
-    if not title or not body:
+    # leading blank lines and trailing line breaks go; indentation and every other character stay
+    body = re.sub(r"\A(?:[ \t]*\n)+", "", SECRET.sub("[REDACTED-SECRET]", body).rstrip("\r\n"))
+    title = SECRET.sub("[REDACTED-SECRET]", " ".join(title.split()))
+    if not title or not body.strip():
         raise Usage("a note needs --title and a body (--body TEXT or stdin)")
-    cwd = resolve_cwd(args.cwd or os.getcwd()) or ""
+    cwd = resolve_cwd(cwd or here()) or ""
     if re.search(r"[\x00-\x1f\x7f]", cwd):
         raise Usage("--cwd holds a control character")
-    host = socket.gethostname().split(".")[0].lower() or "host"
+    host = (os.environ.get("WIKI_HOST") or socket.gethostname()).split(".")[0].lower() or "host"
     now = datetime.now().astimezone()
-    meta = {"title": title, "type": args.type, "cwd": cwd, "host": host,
+    meta = {"title": title, "type": type_, "cwd": cwd, "host": host,
             "created": now.isoformat(timespec="seconds")}
-    if args.gated is not None:  # one line, so the frontmatter cannot lose the gate
-        trig = re.sub(r"(?i)^do not read unless\s+", "", " ".join(args.gated.split()))
+    if gated is not None:  # one line, so the frontmatter cannot lose the gate
+        trig = re.sub(r"(?i)^do not read unless\s+", "", " ".join(gated.split()))
         trig = SECRET.sub("[REDACTED-SECRET]", trig)
         if not trig:
             raise Usage("--gated needs the trigger sentence")
         meta["gated"] = trig
-    INBOX.mkdir(exist_ok=True)
     name = f"{NOTE_PREFIX}{now:%Y%m%d-%H%M%S}-{re.sub(r'[^a-z0-9-]', '-', host)}-{os.urandom(3).hex()}.md"
-    if args.page:
-        slug = link_target(args.page)
-        target = PAGES / f"{slug}.md"
-        if args.gated is not None:
-            raise Usage("--page and --gated do not combine: a gated note gets its own gated page")
+    return name, meta, body
 
-        def open_page() -> Page:
-            if not SLUG_OK.match(slug) or not target.is_file() or Page(target).gated:
-                raise Usage(f"--page {args.page}: no such open page (see `wiki search` or `wiki index`)")
-            return Page(target)
 
-        open_page()
-        try:
-            if os.environ.get("WIKI_NOTES_ONLY") == "1":
-                raise Locked()  # this host never edits pages: the note waits for the host that owns them
-            with Lock():  # no model: the fact goes on the page now, verbatim
-                page = open_page()  # again under the lock: a pass may have gated or removed it
-                pm = dict(page.meta)
-                pm["sources"] = list(dict.fromkeys([*page.sources, f"note/{name}"]))
-                pm["updated"] = today()
-                entry = f"\n## {title} ({now:%Y-%m-%d})\n\n{body}\n"
-                tmp = WIKI / ".git" / f"page-{os.getpid()}-{os.urandom(3).hex()}.tmp"
-                tmp.write_text(dump_frontmatter(pm) + page.body.rstrip("\n") + "\n" + entry)
-                tmp.replace(target)
-                sha_ = commit(f"note on {slug}: {title[:60]}")
-            out(args, {"page": slug, "commit": sha_, **meta}, f"added to [[{slug}]]")
-            return 0
-        except Locked:  # a model pass is running: the note waits in the inbox and names its page
-            meta["page"] = slug
+def write_note(name: str, meta: dict, body: str) -> Path:
+    INBOX.mkdir(exist_ok=True)
     text = "---\n" + "".join(f"{k}: {_quote(v)}\n" for k, v in meta.items()) + "---\n" + body + "\n"
     text = SECRET.sub("[REDACTED-SECRET]", text)
     # Written inside .git (same filesystem, never staged), then renamed: a `git add -A` running now
     # sees no note or the whole note.
     tmp = WIKI / ".git" / f"note-{os.getpid()}-{os.urandom(3).hex()}.tmp"
     tmp.write_text(text)
-    tmp.replace(INBOX / name)
-    out(args, {"note": str(INBOX / name), **meta}, f"saved {INBOX / name}")
+    with StoreWrite():
+        tmp.replace(INBOX / name)
+    return INBOX / name
+
+
+def save_note(title: str, type_: str, body: str, cwd: Optional[str], gated: Optional[str] = None) -> tuple[Path, dict]:
+    """Write one note to inbox/. No model, no git: an atomic file write that is safe in parallel."""
+    name, meta, body = new_note(title, type_, body, cwd, gated)
+    return write_note(name, meta, body), meta
+
+
+def open_page(ref: str) -> Page:
+    """The open (not gated) page a `wiki note --page` names."""
+    slug = link_target(ref)
+    f = PAGES / f"{slug}.md"
+    if not SLUG_OK.match(slug) or not f.is_file() or Page(f).gated:
+        raise Usage(f"--page {ref}: no such open page (see `wiki search` or `wiki index`)")
+    return Page(f)
+
+
+@store_write
+def note_on_page(slug: str, name: str, meta: dict, body: str) -> Optional[str]:
+    """`wiki note --page`: the fact goes on the page now, verbatim, with no model, and is committed.
+    Raises Locked while a model pass or a sync holds the lock, or while the page or log.md has
+    uncommitted changes (a commit of the note would take them along). The index shows only a page's
+    summary, which a note does not change, so it is not regenerated."""
+    with Lock():
+        page = open_page(slug)  # again under the lock: a pass may have gated or removed it
+        # only this page and the log go in this commit, so `wiki undo` of it takes back just the note
+        paths = [str(page.path.relative_to(WIKI)), "log.md"]
+        if git("status", "--porcelain", "--", *paths).stdout.strip():
+            raise Locked()
+        pm = dict(page.meta)
+        pm["sources"] = list(dict.fromkeys([*page.sources, f"note/{name}"]))
+        pm["updated"] = today()
+        entry = f"\n## {meta['title']} ({meta['created'][:10]})\n\n{body}\n"
+        tmp = WIKI / ".git" / f"page-{os.getpid()}-{os.urandom(3).hex()}.tmp"
+        tmp.write_text(dump_frontmatter(pm) + page.body.rstrip("\n") + "\n" + entry)
+        tmp.replace(page.path)
+        message = f"note on {slug}: {meta['title'][:60]}"
+        flagged = [p for p in paths[:1] if redact_file(WIKI / p)]  # as commit() does for what it stages
+        if flagged:
+            append_log("redact", message, [f"token-shaped text redacted in {f}" for f in flagged])
+        git("add", "--", *paths)
+        if git("diff", "--cached", "--quiet", "--", *paths, check=False).returncode == 0:
+            return None
+        git("commit", "-q", "-m", message, "--", *paths)
+        return git("rev-parse", "HEAD").stdout.strip()
+
+
+def cmd_note(args) -> int:
+    """Save one fact for later folding. No model, no git: an atomic file write that is safe in parallel.
+    With --page the fact goes on that page now, verbatim, and is committed."""
+    ensure_repo()
+    if args.type not in NOTE_TYPES:
+        raise Usage(f"--type must be one of {', '.join(NOTE_TYPES)}")
+    if args.page is not None and args.gated is not None:
+        raise Usage("--page and --gated do not combine: a gated note gets its own gated page")
+    body = args.body if args.body is not None else sys.stdin.read()
+    name, meta, body = new_note(args.title, args.type, body, args.cwd, args.gated)
+    if args.page is not None:
+        slug = open_page(args.page).slug
+        # Only the writer host edits pages. Elsewhere, while a model pass or sync holds the lock, or while
+        # the page has uncommitted edits, the note waits in inbox/ naming its page, and the fold puts it there.
+        if writer_host():
+            try:
+                sha_ = note_on_page(slug, name, meta, body)
+                out(args, {"page": slug, "commit": sha_, **meta}, f"added to [[{slug}]]")
+                return 0
+            except Locked:
+                pass
+        meta["page"] = slug
+    path = write_note(name, meta, body)
+    out(args, {"note": str(path), **meta}, f"saved {path}")
     return 0
 
 
 def cmd_notes(args) -> int:
     ensure_repo()
     cwd = resolve_cwd(args.cwd) if args.cwd else None
-    notes = [n if not n["gated"] else {**n, "body": None}  # a gated body is read from its page after a fold
-             for n in pending_notes() if args.all or note_in_scope(n, cwd)]
+    notes = [n if not n["gated"] else {**n, "body": None, "verbatim": None}  # a gated body is read from its page after a fold
+             for n in pending_notes()
+             if args.all or note_in_scope(n, cwd)]
     text = "\n".join(f"{n['created'][:16]}  {n['type']:<9} {n['host']:<10} {n['title']}" for n in notes) \
         or "no pending notes"
     out(args, notes, text)
     return 0
+
+
+def cmd_notes_audit(args) -> int:
+    """Every note ever added to inbox/ or committed onto a page, classified from git history; writes nothing."""
+    ensure_repo()
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    import notes_audit
+    return notes_audit.run(args, sys.modules[__name__])
+
+
+def cmd_recall_eval(args) -> int:
+    """Recall of the session-start context and of every search arm, scored on notes folds placed (git only)."""
+    ensure_repo()
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    import recall_eval
+    return recall_eval.run(args, sys.modules[__name__])
+
+
+# ---- pending: open work listed in pages and notes ----------------------------------------------
+
+PEND_GROUPS = ("needs", "agent", "blocked", "unsorted")
+PEND_LABELS = {"needs": "Needs you", "agent": "Agent can do", "blocked": "Blocked on host",
+               "unsorted": "Open, owner not marked (check before acting)"}
+# A page whose slug names it a list of open work: every bullet outside a closed section is an item.
+PEND_PAGE = re.compile(r"(?:^|-)(?:open-items|agent-todo|todo|handoff)(?:-|$)")
+# On any other page, only the bullets of a section whose heading says it holds open work.
+PEND_HEAD = re.compile(r"(?i)\bopen\b(?![/-])|\bpending\b|\bwaiting on\b|\bto-?do\b|\bagent can do\b|^approved\b"
+                       r"|\bapproved by\b|\bblocked\b|\bnext steps?\b|\b(?:he|she|they|you) owes?\b|\bfollow-ups?\b")
+PEND_CLOSED = re.compile(r"(?i)\b(?:closed|done|deferred|resolved|locked|shipped|fixed|landed|declined|retired"
+                         r"|do not re-ask)\b")
+# Who "the user" is in page text: WIKI_USER_NAMES (comma-separated, e.g. "Alex,Alex Kim") plus "the user".
+_WHO = "|".join(["the user", *(re.escape(n.strip()) for n in os.environ.get("WIKI_USER_NAMES", "").split(",") if n.strip())])
+_ME = _WHO + "|him|her|them"  # a name, or the pronoun the pages use for the user
+_HIS = "his|her|their|the user'?s"
+PEND_HEAD_NEEDS = re.compile(rf"(?i)waiting on (?:{_ME})\b|\b(?:he|she|they|you) owes?\b|\bfor (?:{_WHO})\b"
+                             rf"|\bnot approved\b|\(user\)|\b(?:{_HIS}) calls?\b|\bopen decisions?\b"
+                             rf"|\bdecisions? (?:open|pending)\b|\bneeds (?:you|{_WHO})\b")
+PEND_HEAD_AGENT = re.compile(r"(?i)\bagent can do\b|^approved\b|\bapproved by\b|\bagent to-?do\b")
+# Markers in an item's own text beat its section. The user's come first: "blocked on the user" is theirs to answer.
+PEND_NEEDS = re.compile(
+    rf"(?i)\b(?:needs?|waits?|waiting|blocked)\s+(?:on|for)\s+(?:you|{_ME})\b|\bneeds?\s+(?:{_WHO}|{_HIS})\b"
+    rf"|\bdecision for (?:{_WHO})\b|\b(?:left|still|asks?) for (?:{_WHO})\b|\bfor (?:{_WHO})'?s (?:decision|call|go)\b"
+    rf"|\b(?:{_WHO}|{_HIS})'?s?\s+(?:call|calls|decision|go|go-ahead)\b|\bneeds? (?:a )?(?:new )?decision\b"
+    rf"|\bask (?:{_ME})\b|\bask first\b|\bwhen (?:he|she|they|you) says?\b|\bon (?:{_HIS}) go\b|\bnot approved\b"
+    r"|\bwaits? for \"[^\"]+\"|\bneeds? a (?:new|fresh)\b[^.;]{0,30}\blogin\b")
+# Machines an item can wait on: WIKI_HOSTS (comma-separated host names) plus the generic words.
+PEND_HOSTS = "(?:" + "|".join([*(re.escape(h.strip()) for h in os.environ.get("WIKI_HOSTS", "").split(",") if h.strip()),
+                               r"the (?:server|host|desktop|laptop|vps|box|phone)"]) + ")"
+PEND_BLOCKED = re.compile(
+    r"(?i)\b(?:next|waits? for (?:the )?(?:next )?)\s*(?:(?P<h1>" + PEND_HOSTS + r")'?s?\s*)?boot\b"
+    r"|\b(?:once|when|until|after)\s+(?P<h2>" + PEND_HOSTS + r")\b[^.;:]{0,40}?\b(?:is |are )?(?:back|up|online"
+    r"|boots?|reachable)\b"
+    r"|\b(?:needs?|waits? for|waiting for)\s+(?P<h3>" + PEND_HOSTS + r")'?s?\b[^.;:]{0,20}?\b(?:boot|online|back)\b"
+    r"|\b(?P<h4>" + PEND_HOSTS + r")\s+(?:is\s+)?(?:down|offline|unreachable)\b")
+PEND_DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
+PEND_MMDD = re.compile(r"\((\d\d)-(\d\d)\b")
+PEND_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)")
+PEND_DONE = re.compile(r"^pending-done:\s*([0-9a-f]{8})\s*$", re.M)
+PEND_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`*(\[])")
+PEND_PAST = re.compile(r"(?i)^\W*(?:done|closed|fixed|changed|removed|shipped)\b")
+
+
+def pend_class(text: str, section: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """(group, host) of one item: a marker in its own text, else its section's group (None when unmarked).
+    Markers inside `code spans` are quoted, not meant, so they do not count."""
+    text = re.sub(r"`[^`\n]*`", "", text)
+    if PEND_NEEDS.search(text):
+        return "needs", None
+    m = PEND_BLOCKED.search(text)
+    if m:
+        host = next((g for g in m.groups() if g), None)  # a bare "next boot" names no host
+        return "blocked", host.lower() if host else None
+    if re.match(r"(?i)\W*blocked\b", text):
+        return "blocked", None
+    return section, None
+
+
+def pend_head_class(head: str) -> Optional[str]:
+    if PEND_HEAD_NEEDS.search(head):
+        return "needs"
+    if PEND_HEAD_AGENT.search(head):
+        return "agent"
+    return "blocked" if re.search(r"(?i)\bblocked\b", head) else None
+
+
+def pend_lead(text: str) -> str:
+    """An item's label: its leading **bold** run, else the text up to the first colon."""
+    m = re.match(r"\*\*(.+?)\*\*", text)
+    return m.group(1) if m else text.split(":", 1)[0][:100]
+
+
+def pend_id(source: str, text: str) -> str:
+    return sha(source + "\n" + " ".join(text.lower().split()))[:8]
+
+
+def pend_page_default(p: Page) -> Optional[str]:
+    """The group of the unmarked items of a whole open-work page, from its slug, title and summary."""
+    about = f"{p.slug} {p.title} {p.summary}"
+    if re.search(r"(?i)agent-todo|agent to-?do|agent-doable|without (?:asking|a new decision)", about):
+        return "agent"
+    if re.search(rf"(?i)waiting on (?:{_ME})\b|decisions? (?:(?:he|she|they|you) owes?|for (?:{_WHO}))", about):
+        return "needs"
+    return None
+
+
+def pend_page_items(p: Page) -> list[dict]:
+    whole = bool(PEND_PAGE.search(p.slug)) or "open-items" in p.tags
+    default = pend_page_default(p) if whole else None
+    updated = str(p.meta.get("updated") or "")
+    project = p.scope if isinstance(p.scope, list) else None
+    items, head, open_, group, cur, fence = [], "", False, None, None, False
+
+    def date_of(text: str) -> tuple[Optional[str], str]:
+        m = PEND_DATE.search(text)
+        if m:
+            return m.group(1), "text"
+        m = PEND_MMDD.search(text)
+        if m and updated[:4].isdigit() and 1 <= int(m.group(1)) <= 12:
+            year = int(updated[:4]) - (f"{m.group(1)}-{m.group(2)}" > updated[5:10])
+            return f"{year}-{m.group(1)}-{m.group(2)}", "text"
+        m = PEND_DATE.search(head)
+        if m:
+            return m.group(1), "section"
+        return updated or None, "page"
+
+    def flush():
+        nonlocal cur
+        if cur is not None:
+            text = " ".join(cur.split())
+            if text and not PEND_CLOSED.search(pend_lead(text)):
+                g, host = pend_class(text, group)
+                when, src = date_of(text)
+                items.append({"id": pend_id(p.slug, text), "group": g or "unsorted", "host": host, "text": text,
+                              "source": p.slug, "address": address(p.slug), "section": head or None,
+                              "date": when, "date_from": src, "kind": "page", "project": project})
+        cur = None
+
+    for line in p.body.splitlines():
+        if line.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.*)", line)
+        if m:
+            flush()
+            head = m.group(1).strip()
+            open_ = not PEND_CLOSED.search(head) and (whole or bool(PEND_HEAD.search(head)))
+            group = (pend_head_class(head) or default) if open_ else None
+        elif not open_ or not line.strip():
+            continue
+        elif PEND_ITEM.match(line):  # a top-level bullet starts an item
+            flush()
+            cur = PEND_ITEM.match(line).group(1)
+        elif cur is not None and line[:1] in (" ", "\t"):  # its continuation lines and sub-bullets
+            cur += " " + line.strip()
+        else:  # prose between items is not an item
+            flush()
+    flush()
+    return items
+
+
+def pend_note_items(n: dict) -> list[dict]:
+    """A note is prose: an item is a bullet or paragraph sentence that carries a marker itself."""
+    items, src = [], f"note/{n['file']}"
+    for line in n["body"].splitlines():
+        m = PEND_ITEM.match(line.strip())
+        body = m.group(1) if m else line.strip()
+        if not body or PEND_DONE.match(body) or re.match(r"(?i)\**(?:why|how to apply)\b", body):
+            continue
+        # A short bullet is one item; a paragraph, or a bullet reporting work done, is read sentence by sentence.
+        parts = [body] if m and len(body) <= 400 and not PEND_PAST.match(body) else PEND_SENTENCE.split(body)
+        for s in parts:
+            text = " ".join(s.split())
+            g, host = pend_class(text, None)
+            if not g or PEND_PAST.match(text):
+                continue
+            items.append({"id": pend_id(src, text), "group": g, "host": host, "text": text, "source": src,
+                          "address": None, "section": n["title"], "date": n["created"][:10] or None,
+                          "date_from": "note", "kind": "note", "project": [n["cwd"]] if n["cwd"] else None})
+    return items
+
+
+def pend_in_project(project: Optional[list], cwd: Optional[str]) -> bool:
+    """--project keeps items of pages scoped to that project or its relatives; global pages drop out."""
+    return cwd is None or any(s == cwd or path_related(s, cwd) for s in project or ())
+
+
+def collect_pending(cwd: Optional[str]) -> dict:
+    """Open items in pages and inbox notes, minus those a `pending-done` note closed. Gated pages and notes
+    are parsed but never shown: one line each with their trigger and item count."""
+    notes, done = pending_notes(), {}
+    for n in notes:
+        if n["kind"] is NoteKind.DONE and not n["gated"]:
+            done.setdefault(note_done_id(n["body"]), n["file"])
+    items, gated = [], []
+    for p in load_pages().values():
+        if not pend_in_project(p.scope if isinstance(p.scope, list) else None, cwd):
+            continue
+        found = pend_page_items(p)
+        if p.gated:
+            if found:
+                gated.append({"source": p.slug, "address": address(p.slug), "trigger": p.gated, "items": len(found)})
+        else:
+            items += found
+    for n in notes:
+        # a done note quotes the item it closes, so it is never a source of items itself
+        if not pend_in_project([n["cwd"]] if n["cwd"] else None, cwd) or n["kind"] is NoteKind.DONE:
+            continue
+        found = pend_note_items(n)
+        if n["gated"]:
+            if found:
+                gated.append({"source": f"note/{n['file']}", "address": None, "trigger": n["gated"],
+                              "items": len(found)})
+        else:
+            items += found
+    hidden = [i for i in items if i["id"] in done]
+    items = [i for i in items if i["id"] not in done]
+    # dated items newest first, then those dated only by their page's last update
+    items.sort(key=lambda i: (PEND_GROUPS.index(i["group"]), i["date_from"] == "page",
+                              -int((i["date"] or "0").replace("-", "") or 0),
+                              i["source"]))
+    return {"project": cwd, "counts": {g: sum(i["group"] == g for i in items) for g in PEND_GROUPS},
+            "items": items, "gated": gated,
+            "done": [{"id": i["id"], "note": done[i["id"]], "source": i["source"]} for i in hidden]}
+
+
+def pending_text(data: dict, width: int = 240) -> str:
+    def short(s: str) -> str:
+        s = s.replace("**", "")
+        return s if len(s) <= width else s[:width - 1].rsplit(" ", 1)[0] + " …"
+
+    c = data["counts"]
+    where = f" for {data['project'].replace(str(HOME), '~', 1)}" if data["project"] else ""
+    lines = [f"pending{where}: {c['needs']} need you, {c['agent']} agent can do, {c['blocked']} blocked on host, "
+             f"{c['unsorted']} unmarked" + (f" ({len(data['done'])} marked done, waiting for the fold)"
+                                            if data["done"] else "")]
+    approx = False
+    for g in PEND_GROUPS:
+        group = [i for i in data["items"] if i["group"] == g]
+        if not group:
+            continue
+        lines += ["", f"{PEND_LABELS[g]} ({len(group)})"]
+        for i in group:
+            mark = "~" if i["date_from"] == "page" else " "
+            approx |= mark == "~"
+            host = f"[{i['host']}] " if i["host"] else ""
+            src = (f"wiki://{i['source']}" + (f" § {i['section']}" if i["section"] else "") if i["kind"] == "page"
+                   else f"{i['source']} \"{i['section']}\"")
+            lines += [f"  {i['id']}  {mark}{i['date'] or '?':<10}  {host}{short(i['text'])}",
+                      f"  {'':8}  {'':11}  {short(src)}"]
+    if data["gated"]:
+        lines += ["", f"Gated ({len(data['gated'])}): read only when the trigger applies"]
+        lines += [f"  {g['address'] or g['source']} — DO NOT READ UNLESS {g['trigger']} ({g['items']} items)"
+                  for g in data["gated"]]
+    if not data["items"] and not data["gated"]:
+        lines += ["", "no open items found"]
+    lines += [""]
+    if approx:
+        lines += ["~date: the page's last update; the item itself carries no date"]
+    lines += ["close one: pending --mark-done <id> --why '<what shows it is done>' (writes a wiki note; the fold "
+              "removes the item)"]
+    return "\n".join(lines)
+
+
+def mark_done(ident: str, why: str) -> dict:
+    """Close an item by saving a note the fold acts on; pages are never edited here."""
+    if not re.fullmatch(r"[0-9a-f]{4,8}", ident):
+        raise Usage(f"--mark-done takes an item id from `pending` (4-8 hex characters), got {ident!r}")
+    if not why.strip():
+        raise Usage("--mark-done needs --why '<what shows it is done>' so the fold can trust it")
+    data = collect_pending(None)
+    for d in data["done"]:
+        if d["id"].startswith(ident):
+            return {"id": d["id"], "note": str(INBOX / d["note"]), "already": True}
+    hits = [i for i in data["items"] if i["id"].startswith(ident)]
+    if len(hits) != 1:
+        raise Usage(f"no open item with id {ident}; run `pending --json` for ids" if not hits else
+                    f"id {ident} matches {len(hits)} items ({', '.join(i['id'] for i in hits)}); give more characters")
+    i = hits[0]
+    where = f"wiki://{i['source']}" + (f" (section \"{i['section']}\")" if i["section"] else "") \
+        if i["kind"] == "page" else f"the note {i['source']} (\"{i['section']}\")"
+    fold = (f"remove this item from wiki://{i['source']}, or mark it done there; it needs no other page."
+            if i["kind"] == "page" else "leave this item out when folding that note; it needs no other page.")
+    body = (f"The open item `{i['id']}` from {where} is done: {' '.join(why.split())}\n\n"
+            f"Item: {i['text']}\n\nWhen folding: {fold}\n\npending-done: {i['id']}\n")
+    label = (pend_lead(i["text"]) if i["text"].startswith("**") else i["text"]).replace("**", "").strip(" :")
+    label = label if len(label) <= 90 else label[:89].rsplit(" ", 1)[0] + " …"
+    path, meta = save_note(f"Done: {label}", "project", body,
+                           (i["project"] or [None])[0])
+    return {"id": i["id"], "note": str(path), "already": False, "item": i}
+
+
+def cmd_pending(args) -> int:
+    ensure_repo()
+    if args.mark_done:
+        res = mark_done(args.mark_done, args.why or "")
+        out(args, res, f"{res['id']} already marked done: {res['note']}" if res["already"]
+            else f"{res['id']} marked done: {res['note']} (the next `wiki fold` removes it from its page)")
+        return 0
+    if args.why:
+        raise Usage("--why goes with --mark-done <id>")
+    data = collect_pending(resolve_cwd(args.project))
+    out(args, data, pending_text(data))
+    return 0
+
+
+def rebase_active() -> bool:
+    return any((WIKI / ".git" / d).exists() for d in ("rebase-merge", "rebase-apply"))
 
 
 def cmd_sync(args) -> int:
@@ -2557,18 +4519,22 @@ def cmd_sync(args) -> int:
         raise Usage("no git remote in the wiki repo; add one with `git -C <wiki> remote add origin <url>`")
     with Lock():
         host = socket.gethostname().split(".")[0].lower()
-        if any((WIKI / ".git" / d).exists() for d in ("rebase-merge", "rebase-apply")):
-            # A sync that was killed mid-pull left its rebase open. Close it before committing: the abort
-            # returns to the branch as it was, and notes saved since are untracked files it leaves alone.
-            git("rebase", "--abort", check=False)
-        sha_ = commit(f"notes from {host}")
+        if rebase_active():
+            # Finish recovering an interrupted pull before inspecting or committing any paths.
+            git("rebase", "--abort")
+        dirty = git("status", "--porcelain", "--untracked-files=no").stdout.splitlines()
+        if dirty:
+            raise RuntimeError("cannot sync with tracked or staged edits: " + "; ".join(dirty))
+        fresh = git("ls-files", "--others", "--exclude-standard", "-z", "--", "inbox").stdout.split("\0")
+        sha_ = commit_paths(f"notes from {host}", [p for p in fresh if p.endswith(".md") and Path(p).parent == Path("inbox")])
         branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         pulled = git("pull", "--rebase", "-q", "origin", branch, check=False)
         if pulled.returncode != 0:
-            git("rebase", "--abort", check=False)
+            if rebase_active():
+                git("rebase", "--abort")
             raise RuntimeError(f"pull failed: {pulled.stderr.strip() or pulled.stdout.strip()}")
-        if write_index():
-            commit("index refresh after sync")
+        if write_index(committed_index_pages([])):
+            commit_paths("index refresh after sync", ["index.md"])
         pushed = git("push", "-q", "origin", f"HEAD:{branch}", check=False)
         if pushed.returncode != 0:
             raise RuntimeError(f"push failed: {pushed.stderr.strip()}")
@@ -2581,36 +4547,44 @@ def cmd_sync(args) -> int:
 def cmd_fold(args) -> int:
     """(model) Fold pending agent notes and other inbox notes into pages."""
     ensure_repo()
-    model_host_check()
-    notes = sorted(INBOX.glob("*.md"))
-    if args.dry_run or not notes:
-        out(args, {"inbox": [f.name for f in notes]}, f"{len(notes)} inbox notes" + ("; nothing to fold" if not notes else ""))
+    if not args.dry_run:
+        require_writer("wiki fold")
+    if args.dry_run:
+        notes = sorted(f.name for f in INBOX.glob("*.md"))
+        out(args, {"inbox": notes}, f"{len(notes)} inbox notes" + ("; nothing to fold" if not notes else ""))
         return 0
     with Lock():
-        results = merge_rounds()
-        left = len(list(INBOX.glob("*.md")))
-    folded = max(0, len(notes) - left)
-    out(args, {"runs": results, "folded": folded, "left": left},
-        f"folded {folded} notes in {len(results)} model runs; {left} left")
+        selected = sorted(f.name for f in INBOX.glob("*.md"))
+        results, gated = merge_rounds(selected=set(selected))
+        remaining = sorted(f.name for f in INBOX.glob("*.md"))
+    consumed = [*gated, *(name for r in results for name in r["inboxDone"])]
+    out(args, {"runs": results, "selected": selected, "consumed": consumed, "remaining": remaining,
+               "folded": len(consumed), "left": len(remaining)},
+        f"folded {len(consumed)} notes in {len(results)} model runs; {len(remaining)} left")
     if LIMIT.is_set():
         return 5
     return 1 if any(r["rc"] != 0 for r in results) else 0
 
 
 def session_events(path: Path) -> list[tuple[str, str]]:
-    """(role, text) for each user and assistant message of a Claude Code or omp session file. Tool calls
-    and tool output are left out, except as `[tool: name]` marks."""
+    """(role, text) for Claude Code, omp, Droid and Codex. Omit tool output and reasoning."""
     events = []
     for line in path.open(errors="replace"):
         try:
-            msg = json.loads(line).get("message")
+            event = json.loads(line)
+            msg = event.get("message")
+            if event.get("type") == "response_item":  # Codex also emits event_msg copies; read the message only once.
+                msg = event.get("payload")
+                if not isinstance(msg, dict) or msg.get("type") != "message":
+                    continue
         except (ValueError, AttributeError):
             continue
         if not isinstance(msg, dict) or msg.get("role") not in ("user", "assistant"):
             continue
         content = msg.get("content")
         parts = [content] if isinstance(content, str) else [
-            c.get("text") if c.get("type") == "text" else f"[tool: {c.get('name')}]" if c.get("type") in ("tool_use", "toolCall") else ""
+            c.get("text") if c.get("type") in ("text", "input_text", "output_text") else
+            f"[tool: {c.get('name')}]" if c.get("type") in ("tool_use", "toolCall") else ""
             for c in content or [] if isinstance(c, dict)]
         text = "\n".join(x for x in parts if x).strip()
         if text:
@@ -2676,17 +4650,15 @@ def cmd_verify(args) -> int:
     return 0
 
 
-HOOK_MARK = "context --cwd"
-HOOK_FORMATS = ("droid", "codex", "agy", "text")
-MEMORY_MARK = "Your persistent memory is a wiki of topic pages"  # opens prompts/agent.md; the agy hook looks for it
+HOOK_MARK = "context --cwd"  # the Claude Code hook older installs wrote; is_wiki_hook still finds it
+HOOK_FORMATS = ("claude", "droid", "codex", "agy", "text")
 LAUNCHD_LABEL, SYSTEMD_UNIT = "dev.wiki-memory.nightly", "wiki-memory-nightly"
 
 
-def hook_command(fmt: str = "") -> str:
-    """The shell command a harness runs at session start. Claude Code prints the block as plain text;
-    the others get `wiki hook <format>`, which reads the hook input and answers in that harness's JSON."""
-    base = f'{shlex.quote(sys.executable)} {shlex.quote(str(CODE / "wiki.py"))}'
-    return f"{base} hook {fmt}" if fmt else f'{base} {HOOK_MARK} "$CLAUDE_PROJECT_DIR" --instructions'
+def hook_command(fmt: str) -> str:
+    """The shell command a harness runs at session start: `wiki hook <format>`, which reads the hook input
+    and answers in that harness's JSON (Claude Code's capped to fit its additionalContext limit)."""
+    return f'{shlex.quote(sys.executable)} {shlex.quote(str(CODE / "wiki.py"))} hook {fmt}'
 
 
 def is_wiki_hook(h: dict) -> bool:
@@ -2751,10 +4723,14 @@ def install_claude(remove: bool) -> str:
             return "Claude Code: no wiki hook installed"
         settings["hooks"]["SessionStart"] = without_wiki_hooks(settings["hooks"]["SessionStart"])
     elif mine:
-        return f"Claude Code: hook already in {f}"
+        old = [h for h in mine if h["command"].endswith(f' {HOOK_MARK} "$CLAUDE_PROJECT_DIR" --instructions')]
+        if not old:
+            return f"Claude Code: hook already in {f}"
+        for hook in old:
+            hook["command"] = hook_command("claude")
     else:
         settings.setdefault("hooks", {}).setdefault("SessionStart", []).append(
-            {"hooks": [{"type": "command", "command": hook_command()}]})
+            {"hooks": [{"type": "command", "command": hook_command("claude")}]})
     write_config(f, settings)
     return f"Claude Code: SessionStart hook {'removed from' if remove else 'added to'} {f} (new sessions pick it up)"
 
@@ -3115,12 +5091,23 @@ SETTINGS = (
     ("WIKI_HOME", "~/.local/share/wiki-memory/wiki", "the data repo: pages, inbox, index, log"),
     ("WIKI_STATE", "~/.local/share/wiki-memory/state", "lock, logs, scratch copies, the import ledger"),
     ("WIKI_PROJECTS", "~/.claude/projects", "where Claude Code memory folders and sessions live"),
+    ("WIKI_OMP_SESSIONS", "~/.omp/agent/sessions", "omp sessions for dream and bootstrap"),
+    ("WIKI_DROID_SESSIONS", "~/.factory/sessions", "Droid sessions for dream and bootstrap"),
+    ("WIKI_CODEX_SESSIONS", "~/.codex/sessions", "Codex sessions for dream and bootstrap"),
     ("WIKI_RUNNER", "first of claude, codex, omp on PATH", "the headless agent that does model passes"),
     ("WIKI_RUNNER_CMD", "", "a custom runner command with {prompt}, {cwd} and {model}"),
     ("WIKI_MODEL", "the runner's default", "model for every pass"),
     ("WIKI_IMPORT_MODEL", "WIKI_MODEL", "model for import and refresh"),
     ("WIKI_FOLD_MODEL", "WIKI_MODEL", "model for fold and merge passes"),
     ("WIKI_DREAM_MODEL", "WIKI_MODEL", "model for dream and bootstrap"),
+    ("WIKI_EVAL_MODEL", "the runner's default", "model for notes-audit --judge and recall-eval questions"),
+    ("WIKI_SEMANTIC", "1", "0: search by words only"),
+    ("WIKI_SEMANTIC_TIMEOUT", "10", "seconds to wait for dejavu"),
+    ("WIKI_DEJAVU", "dejavu on PATH", "dejavu executable for search"),
+    ("WIKI_DEJAVU_HOME", "~", "home directory for dejavu"),
+    ("WIKI_USER_NAMES", "", "comma-separated names for the user in pending items"),
+    ("WIKI_HOSTS", "", "comma-separated machine names for pending items"),
+    ("WIKI_TUI_THEME", "", "starting theme for the terminal browser"),
     ("WIKI_NIGHTLY", "sync,refresh,fold", "steps of the nightly pass: any of sync, refresh, dream, fold; empty for none"),
     ("WIKI_NOTES_ONLY", "", "1: this machine never runs a model pass"),
     ("WIKI_SANDBOX", "1", "0: run model passes without a sandbox"),
@@ -3272,6 +5259,47 @@ def cmd_doctor(args) -> int:
     return 1 if any(c["ok"] is False for c in checks) else 0
 
 
+def dream_errors(work: Path, base: dict[str, str], baseline: set[str],
+                 report: Path, report_json: Path, fact_baseline: dict) -> tuple[list[str], dict[str, str]]:
+    errors = []
+    destinations = {}
+    try:
+        if not plain_file(report) or not report.read_text().strip():
+            errors.append("missing or empty Markdown report")
+    except (OSError, UnicodeError):
+        errors.append("unreadable Markdown report")
+    try:
+        data = json.loads(report_json.read_text()) if plain_file(report_json) else None
+        if not isinstance(data, dict):
+            errors.append("missing or invalid JSON report")
+        else:
+            destinations = merge_destinations(data.get("pageMerges", {}))
+    except (OSError, ValueError):
+        errors.append("invalid JSON report")
+    except PromotionRejected as exc:
+        errors.append(str(exc))
+    root = work / "wiki/pages"
+    inbox = work / "wiki/inbox"
+    if (next(scratch_links(work), None) is not None or not root.is_dir() or not inbox.is_dir()
+            or any(inbox.iterdir()) or any(not plain_file(p) for p in root.glob("*.md"))):
+        return [*errors, "dream wrote outside the page contract or created links"], destinations
+    proposed = load_pages(root)
+    errors.extend(sorted(set(check_work(work, fact_baseline)["problems"]) - baseline))
+    live = load_pages()
+    changed = {s for s in base.keys() | proposed.keys()
+               if s not in proposed or sha(proposed[s].text) != base.get(s)}
+    for s in sorted(changed):
+        p, cur = proposed.get(s), live.get(s)
+        if (p and p.gated) or (cur and cur.gated):
+            errors.append(f"cannot change gated page {s}")
+        if (sha(cur.text) if cur else None) != base.get(s):
+            errors.append(f"page changed during dream: {s}")
+    paths = [*(f"pages/{s}.md" for s in sorted(changed & proposed.keys())), "index.md", "log.md"]
+    dirty = git("--literal-pathspecs", "status", "--porcelain", "--ignored=matching", "--", *paths).stdout.splitlines()
+    errors.extend(f"path has uncommitted edits: {row[3:]}" for row in dirty)
+    return errors, destinations
+
+
 def dream_pass(since: float, name: str, sessions: Optional[list[dict]] = None, dry_run: bool = False) -> dict:
     """One model run that reads the sessions in the manifest and updates pages. Takes the lock itself."""
     day = today()
@@ -3283,44 +5311,65 @@ def dream_pass(since: float, name: str, sessions: Optional[list[dict]] = None, d
                   SCHEMA=schema_text(), MANIFEST=manifest, CHECK=f"{SELF} _check {work}")
     if dry_run:
         return {"date": day, "sessions": len(sessions), "report": str(report), "prompt": render("dream.md", **values)}
+    log_file = STATE / "logs" / f"{name}.log"
     with Lock():
-        init_repo()
         reports.mkdir(parents=True, exist_ok=True)
-        snap = commit(f"snapshot before {name}")
+        reports.mkdir(parents=True, exist_ok=True)
+        snap = git("rev-parse", "HEAD").stdout.strip()
         with INTEGRATE:
             work, base = prepare_work(name)
-        rc, secs = run_model(render("dream.md", **values), work, STATE / "logs" / f"{name}.log", DREAM_MAX_TIME,
+        fact_baseline = load_fact_baseline(work)
+        baseline = set(check_work(work, fact_baseline)["problems"])
+        rc, secs = run_model(render("dream.md", **values), work, log_file, DREAM_MAX_TIME,
                              [report, report_json], kind="dream")
-        check_limit(rc, STATE / "logs" / f"{name}.log")
-        res = integrate(work, base, name)
-        ok = rc == 0 and report.exists()
-        append_log("dream", name + ("" if ok else f" (exit {rc}{', no report' if not report.exists() else ''})"),
-                   [f"{len(sessions)} sessions in manifest since {datetime.fromtimestamp(since):%Y-%m-%d %H:%M}",
-                    f"runner {run_label('dream')}, {secs / 60:.1f} min, report {report}", *result_lines(res)])
-        new = commit(f"dream {name}")
+        check_limit(rc, log_file)
+        errors, destinations = (([f"exit {rc}"], {}) if rc != 0 else
+                                dream_errors(work, base, baseline, report, report_json, fact_baseline))
+        res, new = empty_integration(), None
+        if not errors:
+            try:
+                res = integrate(work, base, name, destinations=destinations, fact_baseline=fact_baseline)
+            except PromotionRejected as exc:
+                errors.append(str(exc))
+        if not errors:
+            failures = res.pop("errors", [])
+            paths, units = integration_paths(res), res.pop("units", [])
+            res.pop("proofs", None)
+            if paths or not failures:
+                append_log("dream", name, [f"{len(sessions)} sessions in manifest since {datetime.fromtimestamp(since):%Y-%m-%d %H:%M}",
+                                           f"runner {model_used(log_file)}, {secs / 60:.1f} min, report {report}",
+                                           *result_lines(res)])
+                new = commit_paths(f"dream {name}", paths, metadata=True, operation=name, units=units)
+            errors.extend(f"{f['path']}: {f['reason']}" for f in failures)
+            if not errors:
+                shutil.rmtree(work, ignore_errors=True)
         record_run({"kind": "dream", "batch": name, "rc": rc, "seconds": round(secs), "commit": new,
-                    "date": datetime.now().isoformat(timespec="seconds")})
-        if rc == 0:
-            shutil.rmtree(work, ignore_errors=True)
-    return {"date": day, "name": name, "ok": ok, "exit": rc, "minutes": round(secs / 60, 1), "sessions": len(sessions),
-            "snapshot": snap, "commit": new, "report": str(report) if report.exists() else None,
-            "changes": {k: v for k, v in res.items() if v}, "added": len(res["added"]), "updated": len(res["updated"]),
-            "conflicts": len(res["conflicts"])}
+                    "errors": errors, "date": datetime.now().isoformat(timespec="seconds")})
+    data = {"date": day, "name": name, "ok": not errors, "exit": rc, "minutes": round(secs / 60, 1),
+            "sessions": len(sessions), "snapshot": snap, "commit": new, "operation": name if new else None,
+            "report": str(report) if not errors else None, "changes": {k: v for k, v in res.items() if v},
+            "added": len(res["added"]), "updated": len(res["updated"])}
+    if errors:
+        data.update(errors=errors, work=str(work), artifacts=[str(p) for p in (report, report_json) if plain_file(p)])
+    return data
 
 
 def cmd_dream(args) -> int:
     if not args.dry_run:
-        model_host_check()
+        require_writer("wiki dream")
+        ensure_repo()
     since = time.time() - args.since_hours * 3600
-    data = dream_pass(since, f"dream-{datetime.now():%Y%m%d-%H%M%S}", dry_run=args.dry_run)
+    data = dream_pass(since, f"dream-{today()}-{os.urandom(8).hex()}", dry_run=args.dry_run)
     if args.dry_run:
         out(args, data, data["prompt"])
         return 0
-    new = data["commit"]
-    out(args, data, f"dream {data['date']}: {'ok' if data['ok'] else 'FAILED'} ({data['minutes']:.0f} min); "
-                    f"+{data['added']} pages, ~{data['updated']} updated, {data['conflicts']} conflicts; "
-                    f"report {data['report']}; undo: `wiki undo {new[:7]}`" if new else "no changes")
-    return 0 if data["ok"] else (5 if LIMIT.is_set() else 1)
+    if not data["ok"]:
+        out(args, data, f"dream {data['date']}: FAILED; {'; '.join(data['errors'])}; scratch: {data['work']}")
+        return 5 if LIMIT.is_set() else 1
+    out(args, data, f"dream {data['date']}: ok ({data['minutes']:.0f} min); +{data['added']} pages, "
+                    f"~{data['updated']} updated; report {data['report']}"
+                    + (f"; undo: `wiki undo {data['operation']}`" if data["commit"] else "; no changes"))
+    return 0
 
 
 SEED_PAGES = {
@@ -3376,9 +5425,8 @@ def cmd_bootstrap(args) -> int:
         out(args, {"plan": [{"cwd": b["cwd"], "sessions": len(b["sessions"]), "found": b["found"]} for b in plan],
                    "transcriptKB": kb}, "\n".join([head, *rows]) + hint)
         return 0
-    if plan:
-        model_host_check()
-    else:  # nothing to read: the seed pages and the questions still give the first sessions something
+    require_writer("wiki bootstrap")
+    if not plan:  # nothing to read: the seed pages and the questions still give the first sessions something
         print(none.strip(), file=sys.stderr)
     with Lock():
         seeded = seed_pages()
@@ -3438,19 +5486,38 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--instructions", action="store_true",
                    help="prepend the recall and `wiki note` instructions an agent session needs "
                         "(about 2,300 chars on top of --budget-chars)")
-    verb("read", cmd_read, "print pages").add_argument("slugs", nargs="+")
-    s = verb("search", cmd_search, "ranked literal search")
+    s = verb("read", cmd_read, "print pages")
+    s.add_argument("--ungated-only", action="store_true")
+    s.add_argument("slugs", nargs="+")
+    s = verb("search", cmd_search, "ranked search (words + dejavu meaning by default)")
     s.add_argument("terms", nargs="+")
     s.add_argument("--cwd")
     s.add_argument("--gated", action="store_true")
     s.add_argument("-n", type=int, default=15)
-    verb("backlinks", cmd_backlinks, "pages linking to a page").add_argument("slug")
-    s = verb("graph", cmd_graph, "the pages and their links as one HTML page")
+    s.add_argument("--semantic", action=argparse.BooleanOptionalAction, default=None,
+                   help="fuse dejavu's meaning search (default on when dejavu is on PATH; WIKI_SEMANTIC=0 or "
+                        "--no-semantic for literal only)")
+    s.add_argument("--read", type=positive_int, default=0, metavar="N",
+                   help="also print the top N non-gated hits' pages as `wiki read` does: --read (N=1), "
+                        "--read N or --read=N; put it after the terms when a term is a number")
+    s = verb("backlinks", cmd_backlinks, "pages linking to a page")
+    s.add_argument("--ungated-only", action="store_true")
+    s.add_argument("slug")
+    s = verb("graph", cmd_graph, "the pages and their [[links]] as one HTML page (gated pages left out)")
     s.add_argument("-o", "--output", help="file to write (default: graph.html in the state folder)")
     s.add_argument("--cwd", help="only global pages and this project's")
     s.add_argument("--anon", action="store_true", help="no titles, slugs or summaries: safe to post")
     s.add_argument("--title", default="wiki-memory", help="name shown on the page")
     s.add_argument("--open", action="store_true", help="open the page in the browser")
+    s = verb("serve", cmd_serve, "local Wikipedia-style WebUI for pages, links, search and inbox")
+    s.add_argument("--port", type=int, default=7890, help="port to bind (default: 7890; 0 for ephemeral)")
+    s.add_argument("--host", default="127.0.0.1", help="host to bind (default: 127.0.0.1)")
+    s.add_argument("--open", action="store_true", help="open the UI in the browser")
+    s.add_argument("--gated", action="store_true", help="include gated pages and gated inbox notes")
+    s = verb("tui", cmd_tui, "interactive Ratatui terminal browser for the wiki")
+    s.add_argument("page", nargs="?", help="optional page slug to open first")
+    s.add_argument("--gated", action="store_true", help="include gated pages")
+    s.add_argument("--theme", help="initial colour theme name")
     verb("log", cmd_log, "recent log entries").add_argument("-n", type=int, default=10)
     verb("lint", cmd_lint, "check the wiki").add_argument("--fix", action="store_true")
     s = verb("history", cmd_history, "commits touching a page")
@@ -3520,6 +5587,27 @@ def parser() -> argparse.ArgumentParser:
     s = verb("notes", cmd_notes, "list pending agent notes")
     s.add_argument("--cwd")
     s.add_argument("--all", action="store_true")
+    s = verb("notes-audit", cmd_notes_audit, "every note ever added: folded, thin, dropped or pending (git only)")
+    s.add_argument("--since", metavar="DATE", help="only notes added on or after DATE (YYYY-MM-DD)")
+    s.add_argument("--top", type=int, default=20, help="how many likely-lost notes to list (default 20)")
+    s.add_argument("--judge", type=int, nargs="?", const=10, default=0, metavar="N",
+                   help="(model) ask a model about the N most likely lost notes (default 10; never gated ones)")
+    s.add_argument("--judge-model", default=EVAL_MODEL,
+                   help="model for --judge (default: WIKI_EVAL_MODEL, else the runner's default)")
+    s = verb("recall-eval", cmd_recall_eval, "how often context and search surface the page a folded note is on")
+    s.add_argument("-n", type=positive_int, default=100, help="notes to ask about (default 100)")
+    s.add_argument("--seed", default="recall-v1", help="sample seed (default recall-v1)")
+    s.add_argument("--budget", type=positive_int, default=16000, help="context block budget in chars (default 16000)")
+    s.add_argument("--no-dejavu", dest="dejavu", action="store_false", help="skip the dejavu and hybrid arms")
+    s.add_argument("--no-generate", dest="generate", action="store_false",
+                   help="ask only titles and cached questions; no model call")
+    s.add_argument("--model", default=EVAL_MODEL,
+                   help="model that writes the questions (default: WIKI_EVAL_MODEL, else the runner's default)")
+    s = verb("pending", cmd_pending, "open work from pages and notes: needs you, agent can do, blocked on host")
+    s.add_argument("--project", metavar="CWD", help="only items of pages and notes scoped to this project")
+    s.add_argument("--mark-done", metavar="ID", help="close an item: saves a wiki note (pages are never edited); "
+                                                    "the next fold removes the item")
+    s.add_argument("--why", help="with --mark-done: what shows the item is done")
     verb("sync", cmd_sync, "commit notes, pull and push the shared wiki")
     verb("fold", cmd_fold, "(model) fold pending notes into pages").add_argument("--dry-run", action="store_true")
     s = verb("dream", cmd_dream, "(model) ingest recent sessions")
@@ -3534,9 +5622,45 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def positive_int(s: str) -> int:
+    if not re.fullmatch(r"-?\d+", s) or int(s) < 1:
+        raise argparse.ArgumentTypeError(f"needs a whole number of 1 or more, got {s!r}")
+    return int(s)
+
+
+def hoist_search_read(argv: list[str]) -> list[str]:
+    """
+    `wiki search` takes `--read`, `--read N` or `--read=N` anywhere: they move to the end, where
+    argparse cannot mistake a term for N or stop collecting terms at them. A bare `--read` takes
+    the next token as N only when it is a whole number (`-1` and `0` are refused later); write
+    `--read` after the terms when a term is a number.
+    """
+    verb = next((i for i, a in enumerate(argv) if not a.startswith("-")), None)
+    if verb is None or argv[verb] != "search":
+        return argv
+    rest, tail, spec, i = [], [], None, verb + 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            tail = argv[i:]
+            break
+        if a.startswith("--read="):
+            spec = a[7:]
+        elif a == "--read":
+            nxt = argv[i + 1] if i + 1 < len(argv) else ""
+            if re.fullmatch(r"-?\d+", nxt):
+                spec, i = nxt, i + 1
+            else:
+                spec = "1"
+        else:
+            rest.append(a)
+        i += 1
+    return argv[:verb + 1] + rest + ([f"--read={spec}"] if spec is not None else []) + tail
+
+
 def main(argv: list[str]) -> int:
-    args = parser().parse_args(argv)
-    if threading.current_thread() is threading.main_thread():
+    args = parser().parse_args(hoist_search_read(argv))
+    if threading.current_thread() is threading.main_thread() and args.fn not in (cmd_hook, cmd_serve, cmd_tui):
         signal.signal(signal.SIGTERM, stop_on_sigterm)
     try:
         return args.fn(args)
@@ -3552,4 +5676,5 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    # installed as `pending` too (a symlink to this file): that name is `wiki pending`
+    sys.exit(main((["pending"] if Path(sys.argv[0]).name == "pending" else []) + sys.argv[1:]))
