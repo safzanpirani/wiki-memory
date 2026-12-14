@@ -1,0 +1,20 @@
+[package]
+name = "wiki"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Native read path of the wiki-memory CLI; every other verb runs wiki.py"
+publish = false
+
+[dependencies]
+# getpwnam for `~user` paths and mktime for naive note timestamps, as Python's os.path and datetime do.
+libc = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
