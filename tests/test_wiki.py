@@ -21,6 +21,15 @@ def slug(p: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", p)
 
 
+def P(p) -> str:
+    """A path as the CLI writes it in scopes and compares it: forward slashes (only differs on Windows)."""
+    return Path(p).as_posix()
+
+
+# Windows has no sandbox for model runs; the tests exercise everything else there.
+WIN_ENV = {"USERPROFILE": None, "WIKI_SANDBOX": "0"} if os.name == "nt" else {}
+
+
 class Base(unittest.TestCase):
     """A fresh temp tree per test class."""
 
@@ -36,12 +45,13 @@ class Base(unittest.TestCase):
                        WIKI_OMP=f"{sys.executable} {CODE / 'tests/fake_omp.py'}",
                        WIKI_SEMANTIC="0",
                        GIT_CONFIG_GLOBAL=str(Path.home() / ".gitconfig"))
-        cls.dotfiles = str(home / "Development/dotfiles")
+        cls.env.update({k: str(home) if v is None else v for k, v in WIN_ENV.items()})  # Path.home() reads USERPROFILE there
+        cls.dotfiles = P(home / "Development/dotfiles")
         cls.env.update(WIKI_GLOBAL_DIRS=cls.dotfiles, WIKI_RUNNER="omp", WIKI_CONFIG=str(cls.tmp / "config"),
-                       WIKI_UMBRELLA=os.pathsep.join([str(home / "Development"), str(home / "Development/projects")]))
-        cls.alpha = str(home / "Development/projects/alpha")
-        cls.beta = str(home / "Development/beta")
-        secret_dir = str(home / "Development/projects/secret")
+                       WIKI_UMBRELLA=os.pathsep.join([P(home / "Development"), P(home / "Development/projects")]))
+        cls.alpha = P(home / "Development/projects/alpha")
+        cls.beta = P(home / "Development/beta")
+        secret_dir = P(home / "Development/projects/secret")
         (cls.tmp / "exclude.txt").write_text(f"# test\n{secret_dir}\n")
         for cwd, files in [(cls.dotfiles, {"host-main.md": 150, "user-role.md": 150, "feedback-git.md": 150}),
                            (cls.alpha, {"alpha-deploy.md": 200, "alpha-db.md": 200, "alpha-ui.md": 200}),
@@ -74,7 +84,7 @@ class Base(unittest.TestCase):
 
     def py(self, code: str, **env) -> object:
         """Run code against the wiki module in this fixture's env; returns the JSON it prints last."""
-        r = subprocess.run([sys.executable, "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r})\n"
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r})\n"
                             "import wiki\n" + code], env={**self.env, **env}, capture_output=True, text=True)
         if r.returncode:
             self.fail(f"python exit {r.returncode}\n{r.stdout}\n{r.stderr}")
@@ -937,7 +947,7 @@ console.log(JSON.stringify(r));
         self.assertEqual([x["step"] for x in steps], ["fold"])  # no refresh, no dream, no sync
         self.assertEqual(json.loads(w("nightly", "--json", WIKI_NIGHTLY="").stdout)["steps"], [])
         w("nightly", ok=(2,), WIKI_NIGHTLY="fold,sleep")
-        got = subprocess.run([sys.executable, "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
+        got = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
                               "from pathlib import Path; print(json.dumps([wiki.PASS_MODELS, wiki.runner_command('p', Path('/w'), '5m', "
                               "wiki.PASS_MODELS['fold'][0])[-3:]]))"], env=dict(env, WIKI_RUNNER="claude", WIKI_MODEL="big"),
                              capture_output=True, text=True)
@@ -1014,7 +1024,7 @@ console.log(JSON.stringify(r));
         cfg.mkdir()
         (cfg / "env").write_text('WIKI_RUNNER_CMD=agent --ask "{prompt}"\n')
         env = {k: v for k, v in self.env.items() if k not in ("WIKI_RUNNER", "WIKI_RUNNER_CMD")}
-        r = subprocess.run([sys.executable, "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
                             "from pathlib import Path; print(json.dumps(wiki.runner_command('a b', Path('/w'), '5m')))"],
                            env=dict(env, WIKI_CONFIG=str(cfg)), capture_output=True, text=True)
         self.assertEqual(json.loads(r.stdout), ["agent", "--ask", "a b"])
@@ -1032,7 +1042,7 @@ console.log(JSON.stringify(r));
                       WIKI_CONFIG=str(cfg), WIKI_MODEL="")
         self.assertEqual(got, ["", "omp", None])  # the real environment wins, even when empty; other keys are ignored
         env = {k: v for k, v in self.env.items() if k not in ("WIKI_MODEL", "WIKI_RUNNER")}
-        r = subprocess.run([sys.executable, "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
                             "print(json.dumps([wiki.MODEL, wiki.RUNNER]))"], env=dict(env, WIKI_CONFIG=str(cfg)),
                            capture_output=True, text=True)
         self.assertEqual(json.loads(r.stdout), ["from-file", "codex"])
@@ -1063,7 +1073,7 @@ class PageNotes(Base):
     def note(self, title: str, body: str, *extra: str, code: str = "", **env) -> subprocess.CompletedProcess:
         """`wiki note --page beta`, optionally run in-process after `code` (to fake another host)."""
         argv = ["note", "--type", "project", "--title", title, "--page", "beta", "--body", body, *extra]
-        return subprocess.run([sys.executable, "-c", f"import sys; {code}sys.path.insert(0, {str(CODE)!r}); "
+        return subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys; {code}sys.path.insert(0, {str(CODE)!r}); "
                                f"import wiki; sys.exit(wiki.main({argv!r}))"],
                               env={**self.env, **env}, capture_output=True, text=True)
 

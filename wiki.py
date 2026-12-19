@@ -58,7 +58,6 @@ import argparse
 import contextlib
 import csv
 import enum
-import fcntl
 import hashlib
 import json
 import os
@@ -78,6 +77,75 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
+
+IS_WIN = os.name == "nt"
+
+if IS_WIN:
+    import msvcrt
+
+    if __name__ == "__main__" and not sys.flags.utf8_mode:
+        # Pages, notes and configs are UTF-8; Windows' default text encoding is the ANSI code page. Run
+        # again in UTF-8 mode, which every command this CLI writes (hooks, shim, schedule) already asks for.
+        sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
+
+    def _write_text_lf(self, data, encoding=None, errors=None, newline=None):
+        """Path.write_text that keeps `\\n` (Python 3.9 has no newline argument): pages and notes stay
+        byte-identical across platforms, so hashes, git diffs and the model's own edits agree."""
+        with self.open("w", encoding=encoding, errors=errors, newline="\n" if newline is None else newline) as fh:
+            return fh.write(data)
+
+    Path.write_text = _write_text_lf
+else:
+    import fcntl
+
+
+def lock_file(fh, blocking: bool) -> None:
+    """An exclusive lock on an open file, released by unlock_file or by the process ending. Raises
+    BlockingIOError when another process holds it and blocking is False."""
+    if not IS_WIN:
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        return
+    fh.seek(0)
+    while True:
+        try:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError:
+            if not blocking:
+                raise BlockingIOError("locked by another process")
+            time.sleep(0.05)
+
+
+def unlock_file(fh) -> None:
+    if not IS_WIN:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return
+    fh.seek(0)
+    with contextlib.suppress(OSError):
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def fspath(p) -> str:
+    """A path as the string the CLI compares, stores in scopes and matches by prefix: forward slashes
+    and an upper-case drive letter on Windows, unchanged elsewhere."""
+    s = os.fspath(p)
+    if IS_WIN:
+        s = s.replace("\\", "/")
+        if len(s) >= 2 and s[1] == ":":
+            s = s[0].upper() + s[1:]
+    return s
+
+
+def is_abs_path(s: str) -> bool:
+    return s.startswith("/") or (IS_WIN and re.match(r"[A-Za-z]:/", fspath(s)) is not None)
+
+
+def split_command(s: str) -> list[str]:
+    """A command line from a setting (WIKI_OMP, WIKI_RUNNER_CMD) as argv. POSIX shell rules, except on
+    Windows, where a backslash is a path separator: quotes group words and are dropped."""
+    if not IS_WIN:
+        return shlex.split(s)
+    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "'\"" else w for w in shlex.split(s, posix=False)]
 
 
 def _path(var: str, default: Path) -> Path:
@@ -113,7 +181,7 @@ _load_env_file()
 
 
 def _dirs(var: str) -> list[str]:
-    return [os.path.expanduser(d).rstrip("/") for d in os.environ.get(var, "").split(os.pathsep) if d.strip()]
+    return [fspath(os.path.expanduser(d)).rstrip("/") for d in os.environ.get(var, "").split(os.pathsep) if d.strip()]
 
 
 WIKI = _path("WIKI_HOME", HOME / ".local/share/wiki-memory/wiki")
@@ -126,7 +194,7 @@ EXCLUDE_FILE = _path("WIKI_EXCLUDE", CONFIG / "exclude.txt")
 # The headless agent that does the model passes: claude (`claude -p`), codex (`codex exec`), omp (`omp -p`),
 # or WIKI_RUNNER_CMD, a command line with {prompt}, {cwd} and {model} placeholders.
 RUNNER_BINS = ("claude", "codex", "omp")
-RUNNER_CMD = shlex.split(os.environ.get("WIKI_RUNNER_CMD", ""))
+RUNNER_CMD = split_command(os.environ.get("WIKI_RUNNER_CMD", ""))
 RUNNER = os.environ.get("WIKI_RUNNER") or ("custom" if RUNNER_CMD else
                                            next((r for r in RUNNER_BINS if shutil.which(r)), ""))
 
@@ -160,10 +228,10 @@ OVERSIZE = 8000
 SUMMARY_MAX = 200
 # Umbrella dirs: a page scoped to one applies only there, not to every project below it.
 # WIKI_UMBRELLA adds more (a parent folder that holds many repos), separated by the path separator.
-UMBRELLA = {str(HOME), *_dirs("WIKI_UMBRELLA")}
+UMBRELLA = {fspath(HOME), *_dirs("WIKI_UMBRELLA")}
 # Memory dirs whose facts are mostly cross-project: imported first, serially, with full edit rights.
 # WIKI_GLOBAL_DIRS adds more (a dotfiles or ops repo whose memory is about everything).
-GLOBAL_TIER = tuple(dict.fromkeys([*_dirs("WIKI_GLOBAL_DIRS"), str(HOME), str(HOME / ".claude"), str(HOME / ".omp"),
+GLOBAL_TIER = tuple(dict.fromkeys([*_dirs("WIKI_GLOBAL_DIRS"), *(fspath(p) for p in (HOME, HOME / ".claude", HOME / ".omp")),
                                    *sorted(UMBRELLA)]))
 SKIP_CWD = ("/tmp", "/private/tmp", "/private/var/folders", "/var/folders")
 # A PEM private key is redacted whole, BEGIN through END; with no END line, through the base64 body.
@@ -274,8 +342,8 @@ def as_list(v) -> list:
 
 
 def norm_source(s: str) -> str:
-    s = s.strip().strip("`")
-    for root in (str(PROJECTS) + "/", "~/.claude/projects/", str(HOME / ".claude/projects") + "/"):
+    s = fspath(s.strip().strip("`"))
+    for root in (fspath(PROJECTS) + "/", "~/.claude/projects/", fspath(HOME / ".claude/projects") + "/"):
         if s.startswith(root):
             return s[len(root):]
     return s[2:] if s.startswith("./") else s
@@ -322,7 +390,7 @@ class Page:
             return None
         if v in ("global", ["global"]):
             return "global"
-        return [os.path.expanduser(x).rstrip("/") or "/" for x in as_list(v)]
+        return [fspath(os.path.expanduser(x)).rstrip("/") or "/" for x in as_list(v)]
 
     def links(self) -> list[str]:
         return [link_target(t) for t in LINK.findall(self.body)]
@@ -428,7 +496,7 @@ def page_errors(p: Page) -> list[str]:
     if upd and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(upd)):
         errs.append(f"invalid updated {upd!r}")
     sc = p.scope
-    if isinstance(sc, list) and any(not s.startswith("/") for s in sc):
+    if isinstance(sc, list) and any(not is_abs_path(s) for s in sc):
         errs.append("scope entries must be absolute paths or `global`")
     if len(p.summary) > SUMMARY_MAX:
         errs.append(f"summary longer than {SUMMARY_MAX} chars")
@@ -516,13 +584,13 @@ def hubs_for(pages: dict[str, Page], cwd: str) -> list[Page]:
 
 def here() -> str:
     """The directory the CLI acts for: WIKI_CWD (the hosted API sets it to its client's directory), else ours."""
-    return os.environ.get("WIKI_CWD") or os.getcwd()
+    return fspath(os.environ.get("WIKI_CWD") or os.getcwd())
 
 
 def resolve_cwd(path: Optional[str]) -> Optional[str]:
     if path is None:
         return None
-    return str(Path(os.path.expanduser(path)).resolve()).rstrip("/") or "/"
+    return fspath(Path(os.path.expanduser(path)).resolve()).rstrip("/") or "/"
 
 
 def scoped_index(pages: dict[str, Page], cwd: str, hubs: Optional[list[Page]] = None) -> list[tuple[str, list[str]]]:
@@ -870,6 +938,7 @@ def init_repo() -> bool:
                                      "merge, dream, lint fix and undo.\n")
     if created:
         git("init", "-q", "-b", "main")
+        git("config", "core.autocrlf", "false")  # pages stay LF on Windows too, so diffs and undo agree
     write_index()
     if created:
         append_log("init", "wiki created", [f"home {WIKI}"])
@@ -886,13 +955,13 @@ class Lock:
 
     def __enter__(self):
         try:
-            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(self.fh, blocking=False)
         except BlockingIOError:
             raise Locked()
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fh, fcntl.LOCK_UN)
+        unlock_file(self.fh)
         self.fh.close()
 
 
@@ -916,7 +985,7 @@ class StoreWrite:
             if StoreWrite._depth == 0:
                 STATE.mkdir(parents=True, exist_ok=True)
                 fh = open(STATE / "store-write.lock", "w")
-                fcntl.flock(fh, fcntl.LOCK_EX)
+                lock_file(fh, blocking=True)
                 StoreWrite._fh = fh
             StoreWrite._depth += 1
         except BaseException:
@@ -927,7 +996,7 @@ class StoreWrite:
     def __exit__(self, *exc):
         StoreWrite._depth -= 1
         if StoreWrite._depth == 0:
-            fcntl.flock(StoreWrite._fh, fcntl.LOCK_UN)
+            unlock_file(StoreWrite._fh)
             StoreWrite._fh.close()
             StoreWrite._fh = None
         StoreWrite._rlock.release()
@@ -1181,13 +1250,13 @@ def excluded_dirs() -> tuple[str, ...]:
     if not EXCLUDE_FILE.exists():
         return ()
     lines = (line.split("#", 1)[0].strip() for line in EXCLUDE_FILE.read_text().splitlines())
-    return tuple(os.path.expanduser(line).rstrip("/") for line in lines if line)
+    return tuple(fspath(os.path.expanduser(line)).rstrip("/") for line in lines if line)
 
 
 def is_excluded(cwd: str, dirs: tuple[str, ...]) -> bool:
     """cwd is one of dirs or below one, compared at path boundaries (also after resolving symlinks)."""
-    cands = {cwd.rstrip("/") or "/", os.path.realpath(cwd)}
-    roots = {x.rstrip("/") or "/" for d in dirs for x in (d, os.path.realpath(d))}
+    cands = {cwd.rstrip("/") or "/", fspath(os.path.realpath(cwd))}
+    roots = {x.rstrip("/") or "/" for d in dirs for x in (d, fspath(os.path.realpath(d)))}
     return any(c == d or c.startswith(d.rstrip("/") + "/") for c in cands for d in roots)
 
 
@@ -1253,7 +1322,7 @@ def session_header(path: Path) -> tuple[str, str]:
                 prompt = " ".join(str(content or "").split())[:60]
             if cwd and title:
                 break
-    return cwd, title or prompt
+    return fspath(cwd), title or prompt
 
 
 def slug_to_cwd(slug: str, d: Path) -> tuple[str, str]:
@@ -1265,11 +1334,15 @@ def slug_to_cwd(slug: str, d: Path) -> tuple[str, str]:
         if cwd and path_slug(cwd) == slug:
             return cwd.rstrip("/") or "/", "session"
 
+    def subdirs(base: str) -> list[str]:
+        top = base + "/" if not base or base.endswith(":") else base  # "" is /, "C:" is C:/
+        return [e for e in os.listdir(top) if os.path.isdir(os.path.join(top, e))]
+
     def walk(base: str, rest: str) -> Optional[str]:
         if not rest:
             return base or "/"
         try:
-            entries = [e for e in os.listdir(base or "/") if os.path.isdir(os.path.join(base or "/", e))]
+            entries = subdirs(base)
         except OSError:
             return None
         for e in sorted(entries, key=len, reverse=True):
@@ -1280,14 +1353,17 @@ def slug_to_cwd(slug: str, d: Path) -> tuple[str, str]:
                     return hit
         return None
 
-    hit = walk("", slug)
+    # Windows: C:\Users\x encodes as C--Users-x; the drive is the root the walk starts from
+    drive = re.match(r"([A-Za-z])-(?=-)", slug) if IS_WIN else None
+    root, rest0 = (drive.group(1).upper() + ":", slug[2:]) if drive else ("", slug)
+    hit = walk(root, rest0)
     if hit:
         return hit, "fs"
     # The directory is gone: follow existing parents greedily, keep the rest as one dashed name.
-    base, rest = "", slug
+    base, rest = root, rest0
     while rest:
         try:
-            entries = [e for e in os.listdir(base or "/") if os.path.isdir(os.path.join(base or "/", e))]
+            entries = subdirs(base)
         except OSError:
             break
         nxt = next((e for e in sorted(entries, key=len, reverse=True)
@@ -1346,7 +1422,7 @@ def gate_trigger(f: Path) -> Optional[str]:
 
 def hub_slugs(cwds: list[str], known: Optional[dict[str, str]] = None) -> dict[str, str]:
     def base(c: str, depth: int) -> str:
-        if c == str(HOME):
+        if c == fspath(HOME):
             return "home"
         parts = [p for p in c.split("/") if p][-depth:]
         return re.sub(r"[^a-z0-9]+", "-", "-".join(parts).lower()).strip("-") or "root"
@@ -1524,7 +1600,7 @@ def source_rel(path: str) -> str:
     p = os.path.expanduser(path)
     if not os.path.isabs(p):
         return norm_source(path)
-    root, real = os.path.realpath(PROJECTS), os.path.realpath(p)
+    root, real = fspath(os.path.realpath(PROJECTS)), fspath(os.path.realpath(p))
     if not real.startswith(root + "/"):
         raise Usage(f"{path} is not under {PROJECTS}")
     return real[len(root) + 1:]
@@ -1849,6 +1925,11 @@ def sandbox_prefix() -> list[str]:
         exe = shutil.which("bwrap")
         if exe:
             return [exe, *bwrap_args()]
+    if IS_WIN:
+        raise RuntimeError("Windows has no sandbox this CLI can start a model run in. Set WIKI_SANDBOX=0 "
+                           "(`wiki config set WIKI_SANDBOX 0`) to run model passes without one: the run still works "
+                           "on a scratch copy and only the CLI writes the live wiki, but the runner itself can "
+                           "reach every file your user account can")
     raise RuntimeError("no sandbox found (sandbox-exec on macOS, bubblewrap on Linux): model runs are sandboxed; "
                        "install it, or set WIKI_SANDBOX=0 to run them without")
 
@@ -1892,20 +1973,50 @@ def seconds(spec: str) -> int:
     return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
 
 
+WIN_PROMPT_MAX = 20_000  # Windows caps a whole command line at 32,767 characters
+
+
+def prompt_arg(prompt: str) -> str:
+    """The prompt as one argument. On Windows a prompt too long for a command line goes to a file under the
+    state dir, and the argument tells the runner to read it."""
+    if not IS_WIN or len(prompt) <= WIN_PROMPT_MAX:
+        return prompt
+    d = STATE / "prompts"
+    d.mkdir(parents=True, exist_ok=True)
+    f = d / f"{hashlib.sha256(prompt.encode()).hexdigest()[:16]}.md"
+    f.write_text(prompt)
+    return f"Your task is written in the file {fspath(f)}. Read the whole file first, then do exactly what it says."
+
+
+def native_argv(cmd: list[str]) -> list[str]:
+    """The runner as a program Windows can start with this argv. npm installs CLIs as .cmd scripts, which
+    only cmd.exe runs, and cmd.exe would re-parse the multi-line prompt: refuse those, naming the fix."""
+    if not IS_WIN:
+        return cmd
+    exe = shutil.which(cmd[0]) or cmd[0]
+    if exe.lower().endswith((".cmd", ".bat")):
+        raise Usage(f"{exe} is a .cmd script, and Windows cannot pass a multi-line prompt through one; install the "
+                    "runner's native .exe (the omp and Claude Code installers ship one), or set WIKI_RUNNER_CMD to "
+                    "an .exe command line")
+    return [exe, *cmd[1:]]
+
+
 def runner_command(prompt: str, cwd: Path, max_time: str, model_name: str = "") -> list[str]:
     """The headless agent command for one model run; it must be free to edit files under cwd."""
     model = ["--model", model_name] if model_name else []
+    prompt = prompt_arg(prompt)
     if RUNNER == "claude":
-        return ["claude", "-p", prompt, "--dangerously-skip-permissions", *model]
+        return native_argv(["claude", "-p", prompt, "--dangerously-skip-permissions", *model])
     if RUNNER == "codex":
-        return ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
-                "-C", str(cwd), *model, prompt]
+        return native_argv(["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+                            "-C", str(cwd), *model, prompt])
     if RUNNER == "omp":
-        return [*shlex.split(os.environ.get("WIKI_OMP", "omp")), "-p", *model, "--thinking", THINKING,
-                "--approval-mode", "yolo", "--session-dir", str(STATE / "sessions"), "--cwd", str(cwd),
-                "--max-time", max_time, prompt]
+        return native_argv([*split_command(os.environ.get("WIKI_OMP", "omp")), "-p", *model, "--thinking", THINKING,
+                            "--approval-mode", "yolo", "--session-dir", str(STATE / "sessions"), "--cwd", str(cwd),
+                            "--max-time", max_time, prompt])
     if RUNNER == "custom" and RUNNER_CMD:
-        return [a.replace("{prompt}", prompt).replace("{cwd}", str(cwd)).replace("{model}", model_name) for a in RUNNER_CMD]
+        return native_argv([a.replace("{prompt}", prompt).replace("{cwd}", str(cwd)).replace("{model}", model_name)
+                            for a in RUNNER_CMD])
     raise Usage("no model runner: install Claude Code, Codex or omp, or set WIKI_RUNNER=claude|codex|omp, or "
                 "WIKI_RUNNER_CMD to a command with {prompt}, {cwd} and {model}")
 
@@ -1937,15 +2048,16 @@ def ask_model(prompt: str, model: str = "", timeout: int = 300) -> Optional[str]
                    "-c", 'web_search="disabled"',
                    *flag, "--output-last-message", last, prompt]
         elif RUNNER == "omp":
-            cmd = [*shlex.split(os.environ.get("WIKI_OMP", "omp")), "-p", "--no-session", "--no-tools",
+            cmd = [*split_command(os.environ.get("WIKI_OMP", "omp")), "-p", "--no-session", "--no-tools",
                    "--no-extensions", "--no-skills", *flag, "--thinking", "low", prompt]
         elif RUNNER == "custom" and RUNNER_CMD:
             cmd = [a.replace("{prompt}", prompt).replace("{cwd}", tmp).replace("{model}", model) for a in RUNNER_CMD]
         else:
             return None
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=tmp, stdin=subprocess.DEVNULL)
-        except (OSError, UnicodeError, subprocess.TimeoutExpired):
+            r = subprocess.run(native_argv(cmd), capture_output=True, text=True, timeout=timeout, cwd=tmp,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, UnicodeError, subprocess.TimeoutExpired, Usage):
             return None
         if r.returncode != 0:
             return None
@@ -1980,6 +2092,19 @@ def model_used(log_file: Path) -> str:
     return MODEL_USED.get(str(log_file), RUNNER)
 
 
+# A model run starts in its own process group, so a timeout stops the runner and every child it started.
+OWN_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+
+
+def stop_group(proc: subprocess.Popen, hard: bool) -> None:
+    """Stop a run's process tree: SIGTERM then SIGKILL to its group on POSIX, taskkill /T on Windows."""
+    if IS_WIN:
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", *(["/F"] if hard else [])], capture_output=True)
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL if hard else signal.SIGTERM)
+
+
 def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list[Path] = (),
               stoppable: bool = False, kind: str = "import") -> tuple[Optional[int], float]:
     """Run the model runner to completion; (exit code, seconds). With a fallback chain in the pass's model
@@ -2005,7 +2130,7 @@ def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list
                 fh = log_file.open("w")
                 try:
                     proc = subprocess.Popen(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT,
-                                            stdin=subprocess.DEVNULL, start_new_session=True)
+                                            stdin=subprocess.DEVNULL, **OWN_GROUP)
                 except FileNotFoundError as exc:  # the runner's CLI is not installed
                     fh.write(f"cannot run {cmd[0]}: {exc}\n")
                     proc = None
@@ -2019,13 +2144,12 @@ def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list
                     try:
                         rc = proc.wait(timeout=limit + 120)  # omp enforces max_time itself; this is the backstop
                     except subprocess.TimeoutExpired:
-                        os.killpg(proc.pid, signal.SIGTERM)
+                        stop_group(proc, hard=False)
                         try:
                             proc.wait(timeout=30)
                         except subprocess.TimeoutExpired:
                             pass
-                        with contextlib.suppress(ProcessLookupError):  # children that ignored SIGTERM go too
-                            os.killpg(proc.pid, signal.SIGKILL)
+                        stop_group(proc, hard=True)  # children that ignored the first stop go too
                         proc.wait()
                         fh.write(f"\nwiki: stopped after {max_time}\n")
                         rc = 124
@@ -4655,9 +4779,29 @@ HOOK_FORMATS = ("claude", "droid", "codex", "agy", "text")
 LAUNCHD_LABEL, SYSTEMD_UNIT = "dev.wiki-memory.nightly", "wiki-memory-nightly"
 
 
+def win_word(p) -> str:
+    """A Windows path as one word that Git Bash, PowerShell and cmd.exe all read the same way: forward
+    slashes, and the 8.3 short form when it holds a space (PowerShell would take a quoted first word as a
+    string, not a command). Quoted only when the volume has no short names."""
+    s = fspath(p)
+    if " " in s:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        if ctypes.windll.kernel32.GetShortPathNameW(os.fspath(p), buf, len(buf)):
+            s = fspath(buf.value)
+    return f'"{s}"' if " " in s else s
+
+
+def wiki_argv() -> list[str]:
+    """How another program starts this CLI: the interpreter and the script (UTF-8 mode on Windows)."""
+    return [sys.executable, *(["-X", "utf8"] if IS_WIN else []), str(CODE / "wiki.py")]
+
+
 def hook_command(fmt: str) -> str:
     """The shell command a harness runs at session start: `wiki hook <format>`, which reads the hook input
     and answers in that harness's JSON (Claude Code's capped to fit its additionalContext limit)."""
+    if IS_WIN:
+        return f'{win_word(sys.executable)} -X utf8 {win_word(CODE / "wiki.py")} hook {fmt}'
     return f'{shlex.quote(sys.executable)} {shlex.quote(str(CODE / "wiki.py"))} hook {fmt}'
 
 
@@ -4878,7 +5022,7 @@ def install_adapter(target: str, remove: bool) -> str:
         f.unlink(missing_ok=True)
         return f"{name}: {'removed ' + str(f) if ours else f'no {kind} installed'}"
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text((CODE / src).read_text().replace("__WIKI_COMMAND__", json.dumps([sys.executable, str(CODE / "wiki.py")])[1:-1]))
+    f.write_text((CODE / src).read_text().replace("__WIKI_COMMAND__", json.dumps(wiki_argv())[1:-1]))
     return f"{name}: {kind} written to {f} (new sessions load it)"
 
 
@@ -4946,7 +5090,48 @@ def install_skill(remove: bool) -> str:
     return f"skill: {'removed' if remove else 'copied to'} {', '.join(done)}" if done else "skill: not installed"
 
 
+WIN_SHIM_MARK = "rem wiki-memory command shim"
+
+
+def install_bin_windows(remove: bool) -> str:
+    """Windows: `wiki.cmd` in ~/.local/bin starts this CLI, and that folder joins the user PATH."""
+    shim = HOME / ".local/bin/wiki.cmd"
+    ours = shim.exists() and WIN_SHIM_MARK in shim.read_text(errors="replace")
+    if remove:
+        if ours:
+            shim.unlink()
+            return f"removed {shim}"
+        return f"{shim} is not this CLI's command; left alone"
+    if shim.exists() and not ours:
+        raise Usage(f"{shim} already exists and is another program; move it away first")
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    with shim.open("w", newline="\r\n") as fh:
+        fh.write(f"@echo off\n{WIN_SHIM_MARK}\n"
+                 f'"{sys.executable}" -X utf8 "{CODE / "wiki.py"}" %*\n')
+    return f"wrote {shim}" + add_to_user_path(shim.parent)
+
+
+def add_to_user_path(d: Path) -> str:
+    """Append d to the user's PATH in the registry (new terminals see it); '' when it is already there."""
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                        winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+        try:
+            value, kind = winreg.QueryValueEx(key, "Path")
+        except FileNotFoundError:
+            value, kind = "", winreg.REG_EXPAND_SZ
+        entries = [e for e in value.split(";") if e]
+        if any(fspath(os.path.expandvars(e)).rstrip("/").lower() == fspath(d).lower() for e in entries):
+            return ""
+        winreg.SetValueEx(key, "Path", 0, kind, ";".join([*entries, str(d)]))
+    import ctypes  # tell running programs (Explorer, new terminals) that the environment changed
+    ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, None)
+    return f" and added {d} to your user PATH (open a new terminal)"
+
+
 def install_bin(remove: bool) -> str:
+    if IS_WIN:
+        return install_bin_windows(remove)
     link = HOME / ".local/bin/wiki"
     if remove:
         if link.is_symlink() and os.path.realpath(link) == str(CODE / "wiki.py"):
@@ -4963,7 +5148,12 @@ def install_bin(remove: bool) -> str:
     return f"linked {link}" + ("" if on_path else f" (add {link.parent} to your PATH)")
 
 
+WIN_TASK = "wiki-memory-nightly"
+
+
 def schedule_files() -> list[Path]:
+    if IS_WIN:
+        return [CONFIG / "nightly.cmd"]
     if sys.platform == "darwin":
         return [HOME / f"Library/LaunchAgents/{LAUNCHD_LABEL}.plist"]
     return [HOME / f".config/systemd/user/{SYSTEMD_UNIT}.{ext}" for ext in ("service", "timer")]
@@ -4973,12 +5163,44 @@ def schedule_active() -> bool:
     """Is the nightly job registered with the scheduler (not only written to disk)?"""
     if not all(f.exists() for f in schedule_files()):
         return False
-    cmd = ["launchctl", "print", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"] if sys.platform == "darwin" \
-        else ["systemctl", "--user", "is-enabled", f"{SYSTEMD_UNIT}.timer"]
+    if IS_WIN:
+        cmd = ["schtasks", "/Query", "/TN", WIN_TASK]
+    elif sys.platform == "darwin":
+        cmd = ["launchctl", "print", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"]
+    else:
+        cmd = ["systemctl", "--user", "is-enabled", f"{SYSTEMD_UNIT}.timer"]
     try:
         return subprocess.run(cmd, capture_output=True).returncode == 0
     except OSError:
         return False
+
+
+def install_schedule_windows(remove: bool, hour: int, minute: int, env: dict[str, str], log: Path) -> str:
+    """Windows: a Task Scheduler task (current user, while logged on) that runs a small .cmd script, which
+    sets today's PATH and WIKI_* settings and appends the pass's output to the log."""
+    f = schedule_files()[0]
+    subprocess.run(["schtasks", "/Delete", "/TN", WIN_TASK, "/F"], capture_output=True)
+    if remove:
+        existed = f.exists()
+        f.unlink(missing_ok=True)
+        return "schedule: removed" if existed else "schedule: none installed"
+    if any('"' in x for x in [*env, *env.values()]):
+        raise Usage('a PATH entry or a WIKI_* setting holds a double quote; the job script would be unsafe')
+    pct = lambda t: t.replace("%", "%%")  # cmd.exe expands %NAME% even inside quotes
+    lines = ["@echo off", "rem wiki-memory nightly pass, written by `wiki install schedule`"]
+    lines += [f'set "{k}={pct(v)}"' for k, v in env.items()]
+    lines.append(f'{win_word(sys.executable)} -X utf8 {win_word(CODE / "wiki.py")} nightly >> "{pct(str(log))}" 2>&1')
+    log.parent.mkdir(parents=True, exist_ok=True)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with f.open("w", newline="\r\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    r = subprocess.run(["schtasks", "/Create", "/TN", WIN_TASK, "/TR", win_word(f), "/SC", "DAILY",
+                        "/ST", f"{hour:02d}:{minute:02d}", "/F"], capture_output=True, text=True)
+    if r.returncode != 0:
+        f.unlink(missing_ok=True)  # nothing half-installed
+        raise RuntimeError(f"schtasks /Create failed, no task installed: {(r.stderr or r.stdout).strip()}")
+    return (f"schedule: `wiki nightly` every day at {hour:02d}:{minute:02d} (Task Scheduler task {WIN_TASK}, "
+            f"runs while you are logged on; log {log})")
 
 
 def install_schedule(remove: bool, at: str) -> str:
@@ -4994,6 +5216,8 @@ def install_schedule(remove: bool, at: str) -> str:
            **{k: v for k, v in sorted(os.environ.items()) if k.startswith("WIKI_")}}
     if not remove and any(re.search(r"[\x00-\x1f\x7f]", x) for x in [*argv, *env, *env.values(), str(log)]):
         raise Usage("a path, PATH or a WIKI_* setting holds a control character; the job file would be unsafe")
+    if IS_WIN:
+        return install_schedule_windows(remove, hour, minute, env, log)
     if sys.platform == "darwin":
         domain = f"gui/{os.getuid()}"
         subprocess.run(["launchctl", "bootout", f"{domain}/{LAUNCHD_LABEL}"], capture_output=True)
@@ -5196,17 +5420,18 @@ def cmd_doctor(args) -> int:
 
     have = (WIKI / ".git").exists()
     check("wiki", have, str(WIKI) + (f": {len(load_pages())} pages" if have else " missing"), "wiki init")
-    exe = shutil.which({"custom": RUNNER_CMD[0] if RUNNER_CMD else "", "omp": shlex.split(os.environ.get("WIKI_OMP", "omp"))[0]}
+    exe = shutil.which({"custom": RUNNER_CMD[0] if RUNNER_CMD else "", "omp": split_command(os.environ.get("WIKI_OMP", "omp"))[0]}
                        .get(RUNNER, RUNNER)) if RUNNER else None
     notes_only = os.environ.get("WIKI_NOTES_ONLY") == "1"
     check("model runner", True if notes_only else bool(exe),
           "not needed (WIKI_NOTES_ONLY=1)" if notes_only else (f"{RUN_LABEL} ({exe})" if exe else "none found"),
           "install Claude Code, Codex or omp, or set WIKI_RUNNER / WIKI_RUNNER_CMD")
-    box = shutil.which("sandbox-exec" if sys.platform == "darwin" else "bwrap")
+    box = None if IS_WIN else shutil.which("sandbox-exec" if sys.platform == "darwin" else "bwrap")
     off = os.environ.get("WIKI_SANDBOX", "1") == "0"
     check("sandbox", True if notes_only else (None if off else bool(box)),
           "off (WIKI_SANDBOX=0): model runs are unprotected" if off else (box or "none found"),
-          "install bubblewrap" if sys.platform != "darwin" else "")
+          "wiki config set WIKI_SANDBOX 0   (Windows has no sandbox; model runs still use a scratch copy)" if IS_WIN
+          else "install bubblewrap" if sys.platform != "darwin" else "")
     files = sum(len(p["files"]) + len(p["gated"]) for p in source_projects()) if have else 0
     covered = coverage()["pct"] if have and files else None
     check("memory files", True if files else None,
