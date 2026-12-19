@@ -2137,7 +2137,8 @@ def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list
     try:
         # CreateProcess counts UTF-16 code units after quoting. A .cmd shim also re-parses its arguments.
         if IS_WIN and (is_cmd_script(runner_bin()) or len(prompt) > WIN_PROMPT_MAX or
-                       len(subprocess.list2cmdline([prompt]).encode("utf-16-le")) > 2 * WIN_PROMPT_MAX):
+                       (len(prompt) > WIN_PROMPT_MAX // 2 and
+                        len(subprocess.list2cmdline([prompt]).encode("utf-16-le")) > 2 * WIN_PROMPT_MAX)):
             with tempfile.NamedTemporaryFile("w", dir=cwd, suffix=".md", encoding="utf-8", newline="\n", delete=False) as fh:
                 prompt_file = Path(fh.name)
                 fh.write(prompt)
@@ -2183,9 +2184,11 @@ def run_model(prompt: str, cwd: Path, log_file: Path, max_time: str, extra: list
                   f"trying {models[i + 1]}", file=sys.stderr, flush=True)
         return rc, time.time() - t0
     finally:
-        redact_run(cwd, t0 - 1, [log_file, *kept, *extra])
-        if prompt_file is not None:
-            prompt_file.unlink(missing_ok=True)
+        try:
+            if prompt_file is not None:
+                prompt_file.unlink(missing_ok=True)
+        finally:
+            redact_run(cwd, t0 - 1, [log_file, *kept, *extra])
 
 
 def plain_file(path: Path) -> bool:
@@ -5296,19 +5299,24 @@ def install_schedule_windows(remove: bool, hour: int, minute: int, env: dict[str
     f.parent.mkdir(parents=True, exist_ok=True)
     # /Create /F replaces the task. Keep the working script and task intact if registration fails.
     existed = f.exists()
-    if not existed:
-        f.touch(exist_ok=False)  # GetShortPathNameW needs an existing file
+    with tempfile.NamedTemporaryFile("w", dir=f.parent, newline="\r\n", delete=False) as fh:
+        staged = Path(fh.name)
+        fh.write("\n".join(lines) + "\n")
     try:
+        if not existed:
+            staged.replace(f)  # GetShortPathNameW needs an existing file
         r = subprocess.run(["schtasks", "/Create", "/TN", WIN_TASK, "/TR", win_word(f), "/SC", "DAILY",
                             "/ST", f"{hour:02d}:{minute:02d}", "/F"], capture_output=True, text=True, errors="replace")
         if r.returncode != 0:
             raise RuntimeError(f"schtasks /Create failed: {(r.stderr or r.stdout).strip()}")
+        if existed:
+            staged.replace(f)
     except BaseException:
-        if not existed:
+        if not existed and not staged.exists():
             f.unlink(missing_ok=True)
         raise
-    with f.open("w", newline="\r\n") as fh:
-        fh.write("\n".join(lines) + "\n")
+    finally:
+        staged.unlink(missing_ok=True)
     return (f"schedule: `wiki nightly` every day at {hour:02d}:{minute:02d} (Task Scheduler task {WIN_TASK}, "
             f"runs while you are logged on; log {log})")
 

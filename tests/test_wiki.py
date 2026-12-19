@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
         cls.env = dict(os.environ, HOME=str(home), WIKI_HOME=str(cls.tmp / "wiki"), WIKI_STATE=str(cls.tmp / "state"),
                        WIKI_PROJECTS=str(cls.projects), WIKI_OMP_SESSIONS=str(home / ".omp/agent/sessions"),
                        WIKI_EXCLUDE=str(cls.tmp / "exclude.txt"), WIKI_BATCH_CHARS="400",
-                       WIKI_OMP=f"{sys.executable} {CODE / 'tests/fake_omp.py'}",
+                       WIKI_OMP=f'"{sys.executable}" "{CODE / "tests/fake_omp.py"}"',
                        WIKI_SEMANTIC="0",
                        GIT_CONFIG_GLOBAL=str(Path.home() / ".gitconfig"))
         cls.env.update({k: str(home) if v is None else v for k, v in WIN_ENV.items()})  # Path.home() reads USERPROFILE there
@@ -1030,13 +1030,76 @@ console.log(JSON.stringify(r));
         log.write_text("".join(json.dumps(event) + "\n" for event in events))
         self.assertEqual(self.j("transcript", str(log))["text"], "[0] user: Which port?\n\n[1] assistant: Port 8443.")
 
+    def test_windows_scope_and_runner_paths(self):
+        got = self.py(r'''
+wiki.IS_WIN = True
+page = wiki.Page(wiki.PAGES / "shop.md", parsed=({"scope": ["c:\\"], "hub-for": ["c:\\"]}, []))
+refused = []
+for cmd in [["runner.cmd", "a&b"], ["bad%name%.cmd", "ok"], ["runner.bat", "a\nb"]]:
+    try:
+        wiki.native_argv(cmd)
+    except wiki.Usage:
+        refused.append(cmd[0])
+print(json.dumps([page.scope, page.hub_for, wiki.in_scope(page, "C:/work"), refused,
+                  wiki.split_command(r'"C:\Program Files\runner.exe" --ask "a b"')]))
+''')
+        self.assertEqual(got, [["C:/"], ["C:/"], True, ["runner.cmd", "bad%name%.cmd", "runner.bat"],
+                               [r"C:\Program Files\runner.exe", "--ask", "a b"]])
+
+    def test_runner_prompt_file_lifetime(self):
+        fake = self.tmp / "read prompt.py"
+        fake.write_text("import pathlib, re, sys\n"
+                        "p = pathlib.Path(re.search(r'\\b[\\w-]+\\.md\\b', sys.argv[-1])[0])\n"
+                        "print(len(p.read_text(encoding='utf-8')))\n")
+        got = self.py('''
+wiki.IS_WIN = True
+work = wiki.STATE / 'work/prompt test'
+work.mkdir(parents=True)
+log = wiki.STATE / 'logs/prompt.log'
+rc, _ = wiki.run_model(chr(0x10400) * 18000, work, log, '1m')
+print(json.dumps([rc, log.read_text().strip(), [p.name for p in work.iterdir()]]))
+''', WIKI_OMP=f'"{sys.executable}" "{fake}"', WIKI_SANDBOX="0")
+        self.assertEqual(got, [0, "18000", []])
+
+    def test_windows_undo_refuses_nonportable_tree_names(self):
+        got = self.py(r'''
+wiki.IS_WIN = True
+refused = []
+for path in [r"pages/..\outside.md", "D:/outside.md", "pages/name:stream", "../outside.md"]:
+    try:
+        with wiki.undo_parent(path):
+            pass
+    except OSError as exc:
+        if "unsafe Windows path" in str(exc):
+            refused.append(path)
+print(json.dumps(refused))
+''')
+        self.assertEqual(got, [r"pages/..\outside.md", "D:/outside.md", "pages/name:stream", "../outside.md"])
+
+    def test_windows_schedule_keeps_working_job_on_failure(self):
+        got = self.py('''
+from unittest.mock import patch
+wiki.IS_WIN = True
+f = wiki.schedule_files()[0]
+f.parent.mkdir(parents=True, exist_ok=True)
+f.write_bytes(b'previous job')
+with patch.object(wiki, 'win_word', return_value=str(f)), patch('subprocess.run') as run:
+    run.return_value.returncode = 1
+    run.return_value.stderr = 'failure'
+    for value in ['bad"path', 'valid']:
+        try:
+            wiki.install_schedule_windows(False, 4, 30, {'PATH': value}, wiki.STATE / 'nightly.log')
+        except (wiki.Usage, RuntimeError):
+            pass
+    print(json.dumps([f.read_text(), [call.args[0][1] for call in run.call_args_list]]))
+''')
+        self.assertEqual(got, ['previous job', ['/Create']])
+
     def test_runner_commands(self):
         code = ("from pathlib import Path\n"
                 "print(json.dumps(wiki.runner_command('PROMPT', Path('/w'), '5m', wiki.PASS_MODELS['import'][0])))")
         def argv(got: list, want: list) -> None:
             if os.name == "nt" and got and Path(got[0]).is_absolute():  # Windows starts the runner by its resolved path
-                if got[0].lower().endswith(".cmd"):  # and hands a .cmd shim (npm's claude, codex) its prompt in a file
-                    got = ["PROMPT" if a.startswith("Your task is written in the file ") else a for a in got]
                 got = [Path(got[0]).stem.lower(), *got[1:]]
             self.assertEqual(got, want)
         argv(self.py(code, WIKI_RUNNER="claude", WIKI_MODEL="haiku"),
@@ -2419,7 +2482,7 @@ class Units(Base):
                 "log = wiki.STATE / 'logs/chain.log'\nrc, _ = wiki.run_model('x', work, log, '1m')\n"
                 "print(json.dumps({'rc': rc, 'model': wiki.model_used(log), 'log': log.read_text(), "
                 "'kept': sorted(p.name for p in log.parent.glob('chain.*.log'))}))")
-        env = dict(WIKI_OMP=f"{sys.executable} {fake}", WIKI_SANDBOX="0")
+        env = dict(WIKI_OMP=f'"{sys.executable}" "{fake}"', WIKI_SANDBOX="0")
         # a provider limit hands the run to the next model; the failed attempt's log is kept beside it
         got = self.py(code, WIKI_MODEL="limited/a, good/b", **env)
         self.assertEqual((got["rc"], got["model"], got["log"]), (0, "omp/good/b", "done by good/b\n"))
