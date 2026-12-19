@@ -11,7 +11,7 @@
 
 function Find-WikiPython {
     # The py launcher first (it skips the Microsoft Store stub), then python on PATH; 3.9 or newer.
-    $probe = 'import sys; print(sys.executable if sys.version_info >= (3, 9) else "")'
+    $probe = 'import sys; sys.version_info >= (3, 9) and print(sys.executable)'
     foreach ($cmd in @(@('py', '-3'), @('python'), @('python3'))) {
         if (-not (Get-Command $cmd[0] -ErrorAction SilentlyContinue)) { continue }
         $rest = @($cmd | Select-Object -Skip 1)
@@ -49,6 +49,7 @@ function Install-WikiMemory {
 
     if ($passthru -contains '--dry-run') {
         & $python -X utf8 $wiki install @passthru
+        if ($LASTEXITCODE -ne 0) { throw "install: dry run failed (exit $LASTEXITCODE)" }
         return
     }
     $named = @($passthru | Where-Object { -not "$_".StartsWith('-') }).Count -gt 0
@@ -58,6 +59,7 @@ function Install-WikiMemory {
     # Windows has no sandbox for the model passes (sandbox-exec and bubblewrap are macOS and Linux tools).
     # They still edit a scratch copy, and only the CLI writes the live wiki.
     & $python -X utf8 $wiki config set WIKI_SANDBOX 0 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "install: wiki config failed (exit $LASTEXITCODE)" }
     Write-Output 'note: model passes run without a sandbox on Windows (WIKI_SANDBOX=0); they edit a scratch copy, and only wiki itself writes the live wiki'
     if ($named) {
         & $python -X utf8 $wiki install bin @passthru

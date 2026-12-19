@@ -54,7 +54,7 @@ irm https://raw.githubusercontent.com/safzanpirani/wiki-memory/main/install.ps1 
 
 It does what `install.sh` does, with three differences. The command is `wiki.cmd` in `~\.local\bin`, and the installer adds that folder to your user PATH, so open a new terminal afterwards. Hooks call the interpreter and `wiki.py` by full path in UTF-8 mode (`python -X utf8`), written so that Git Bash, PowerShell and cmd.exe all run them. The nightly job is a Task Scheduler task (`wiki-memory-nightly`) that runs while you are logged on.
 
-Windows has no sandbox the CLI can start a model pass in, so the installer sets `WIKI_SANDBOX=0`. The pass still edits a scratch copy, and only the CLI writes the live wiki, but the runner can reach any file your account can. The model runner must be a native `.exe` (omp and Claude Code's native installer ship one): npm's `.cmd` shims cannot take a multi-line prompt on Windows, and `wiki` says so instead of starting them.
+Windows has no sandbox the CLI can start a model pass in, so the installer sets `WIKI_SANDBOX=0`. The runner edits a scratch copy but can reach any file your account can. Prefer a native `.exe` runner. For npm's `.cmd` shims, `wiki` puts the prompt in a temporary file in the scratch copy and rejects paths or arguments that cmd.exe could reinterpret. Use a native runner for tool-free requests such as `notes-audit --judge`.
 
 | Agent | What the installer changes | When memory loads |
 |---|---|---|

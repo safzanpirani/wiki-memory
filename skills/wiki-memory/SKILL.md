@@ -19,6 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/safzanpirani/wiki-memory/main/insta
 
 The script clones the repository to `~/.local/share/wiki-memory/src`, links `wiki` into `~/.local/bin`, creates an empty wiki, and wires every agent it finds on the machine: Claude Code, Codex, Droid, OpenCode, Pi, omp and Antigravity. It needs `python3` (3.9 or newer) and `git`. From a checkout, `./install.sh` does the same.
 
+On Windows, in PowerShell: `irm https://raw.githubusercontent.com/safzanpirani/wiki-memory/main/install.ps1 | iex`. It needs Python 3.9 or newer (`py -3`) and Git for Windows, writes `wiki.cmd` to `~\.local\bin` and adds that folder to the user PATH, so a shell started before the install must call `~\.local\bin\wiki.cmd` by its full path. It sets `WIKI_SANDBOX=0`, because Windows has no sandbox for model passes.
+
 After it finishes:
 
 1. Run `wiki doctor` and act on every `fix:` line the user wants.
