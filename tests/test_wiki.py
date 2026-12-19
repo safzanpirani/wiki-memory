@@ -26,6 +26,18 @@ def P(p) -> str:
     return Path(p).as_posix()
 
 
+def script(path: Path, body: str) -> Path:
+    """An executable Python script. Windows cannot start a .py by its shebang, so there the returned
+    path is a .cmd beside it that runs the script with this interpreter."""
+    path.write_text("#!/usr/bin/env python3\n" + body)
+    path.chmod(0o755)
+    if os.name != "nt":
+        return path
+    cmd = path.with_suffix(".cmd")
+    cmd.write_text(f'@"{sys.executable}" "{path}" %*\n')
+    return cmd
+
+
 # Windows has no sandbox for model runs; the tests exercise everything else there.
 WIN_ENV = {"USERPROFILE": None, "WIKI_SANDBOX": "0"} if os.name == "nt" else {}
 
@@ -226,11 +238,10 @@ class WikiSmoke(Base):
         self.assertIn("wiki note --type", full["text"])
         # the recall list names dejavu only when it is on PATH
         no_dejavu = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep)
-                                    if d and not (Path(d) / "dejavu").exists())
+                                    if d and not shutil.which("dejavu", path=d))
         fake_bin = self.tmp / "fake-bin"
         fake_bin.mkdir(exist_ok=True)
-        (fake_bin / "dejavu").write_text("#!/bin/sh\n")
-        (fake_bin / "dejavu").chmod(0o755)
+        script(fake_bin / "dejavu", "")
         for path, expected in ((no_dejavu, False), (f"{fake_bin}{os.pathsep}{no_dejavu}", True)):
             r = subprocess.run([sys.executable, str(WIKI_PY), "context", "--cwd", self.alpha, "--instructions"],
                                env={**self.env, "PATH": path}, capture_output=True, text=True, check=True)
@@ -786,7 +797,8 @@ class Public(Base):
         self.wiki("install", "claude-code", "omp", "--remove")
         self.assertEqual([h["command"] for e in json.loads(settings.read_text())["hooks"]["SessionStart"] for h in e["hooks"]],
                          ["echo hi", "echo neighbour"])
-        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
         settings.write_text("{not json")
         self.wiki("install", "claude-code", ok=(2,))
         self.assertEqual(settings.read_text(), "{not json")
@@ -829,7 +841,7 @@ class Public(Base):
                          ("", "{}"))
         if shutil.which("node"):  # OpenCode 1: first message, not again, not a subagent session, again after compaction
             js = self.tmp / "oc.mjs"
-            js.write_text(f"""import {{ WikiMemoryPlugin }} from "{self.home}/.config/opencode/plugins/wiki-memory.js";
+            js.write_text(f"""import {{ WikiMemoryPlugin }} from "{(self.home / '.config/opencode/plugins/wiki-memory.js').as_uri()}";
 const p = await WikiMemoryPlugin({{ directory: "{self.beta}" }});
 const send = async (id) => {{ const o = {{ parts: [{{ type: "text", text: "hi" }}] }}; await p["chat.message"]({{ sessionID: id }}, o); return o.parts[0].text; }};
 await p.event({{ event: {{ type: "session.created", properties: {{ info: {{ id: "child", parentID: "s1" }} }} }} }});
@@ -842,7 +854,7 @@ console.log(JSON.stringify(r.map((t) => t.includes("[[beta]]"))));
             self.assertEqual(r.stdout.strip(), "[true,false,false,true]", r.stderr)
         if shutil.which("bun"):  # Pi: first turn, not again, again after compaction, not after an extension reload
             ts = self.tmp / "pi.ts"
-            ts.write_text(f"""import ext from "{self.home}/.pi/agent/extensions/wiki-memory.ts";
+            ts.write_text(f"""import ext from "{P(self.home / '.pi/agent/extensions/wiki-memory.ts')}";
 const h: Record<string, Function> = {{}};
 ext({{ on: (e: string, f: Function) => (h[e] = f) }} as never);
 const turn = async () => Boolean((await h.before_agent_start({{}}, {{ cwd: "{self.beta}" }}))?.message?.content?.includes("[[beta]]"));
@@ -865,11 +877,18 @@ console.log(JSON.stringify(r));
             self.assertFalse((self.home / gone).exists(), gone)
         self.wiki("install", "nope", ok=(2,))
         # someone else's `wiki` is never replaced
-        other = self.home / ".local/bin/wiki"
-        other.parent.mkdir(parents=True, exist_ok=True)
-        other.symlink_to("/usr/bin/true")
-        self.wiki("install", "bin", ok=(2,))
-        self.assertEqual(os.readlink(other), "/usr/bin/true")
+        if os.name == "nt":
+            other = self.home / ".local/bin/wiki.cmd"
+            other.parent.mkdir(parents=True, exist_ok=True)
+            other.write_text("@echo another program\n")
+            self.wiki("install", "bin", ok=(2,))
+            self.assertEqual(other.read_text(), "@echo another program\n")
+        else:
+            other = self.home / ".local/bin/wiki"
+            other.parent.mkdir(parents=True, exist_ok=True)
+            other.symlink_to("/usr/bin/true")
+            self.wiki("install", "bin", ok=(2,))
+            self.assertEqual(os.readlink(other), "/usr/bin/true")
         other.unlink()
         # a notes-only host queues a page note instead of editing the page
         r = subprocess.run([sys.executable, str(WIKI_PY), "note", "--type", "project", "--title", "From a notes host",
@@ -895,6 +914,8 @@ console.log(JSON.stringify(r));
                    WIKI_OMP_SESSIONS=str(home / "none"), FAKE_OMP_BOOTSTRAP="1", WIKI_EXCLUDE=str(home / "exclude.txt"))
         for k in ("WIKI_GLOBAL_DIRS", "WIKI_UMBRELLA"):
             env.pop(k)
+        if os.name == "nt":
+            env["USERPROFILE"] = str(home)  # the home directory Windows Python reads
 
         def w(*args, ok=(0,), **extra):
             r = subprocess.run([sys.executable, str(WIKI_PY), *args], env={**env, **extra}, capture_output=True, text=True)
@@ -942,7 +963,8 @@ console.log(JSON.stringify(r));
         self.assertEqual(rows["WIKI_USER_NAMES"]["value"], "Sam,Sam Lee")
         self.assertEqual(rows["WIKI_HOME"]["source"], "environment")
         self.assertEqual(rows["WIKI_MAX_TIME"]["source"], "default")
-        self.assertEqual(oct((home / "config/env").stat().st_mode & 0o777), "0o600")
+        if os.name != "nt":  # Windows has no owner-only file mode
+            self.assertEqual(oct((home / "config/env").stat().st_mode & 0o777), "0o600")
         steps = json.loads(w("nightly", "--json").stdout)["steps"]
         self.assertEqual([x["step"] for x in steps], ["fold"])  # no refresh, no dream, no sync
         self.assertEqual(json.loads(w("nightly", "--json", WIKI_NIGHTLY="").stdout)["steps"], [])
@@ -1011,13 +1033,19 @@ console.log(JSON.stringify(r));
     def test_runner_commands(self):
         code = ("from pathlib import Path\n"
                 "print(json.dumps(wiki.runner_command('PROMPT', Path('/w'), '5m', wiki.PASS_MODELS['import'][0])))")
-        self.assertEqual(self.py(code, WIKI_RUNNER="claude", WIKI_MODEL="haiku"),
-                         ["claude", "-p", "PROMPT", "--dangerously-skip-permissions", "--model", "haiku"])
-        self.assertEqual(self.py(code, WIKI_RUNNER="codex", WIKI_MODEL=""),
-                         ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
-                          "-C", "/w", "PROMPT"])
-        self.assertEqual(self.py(code, WIKI_RUNNER="", WIKI_RUNNER_CMD="agent --dir {cwd} --ask {prompt}"),
-                         ["agent", "--dir", "/w", "--ask", "PROMPT"])
+        def argv(got: list, want: list) -> None:
+            if os.name == "nt" and got and Path(got[0]).is_absolute():  # Windows starts the runner by its resolved path
+                if got[0].lower().endswith(".cmd"):  # and hands a .cmd shim (npm's claude, codex) its prompt in a file
+                    got = ["PROMPT" if a.startswith("Your task is written in the file ") else a for a in got]
+                got = [Path(got[0]).stem.lower(), *got[1:]]
+            self.assertEqual(got, want)
+        argv(self.py(code, WIKI_RUNNER="claude", WIKI_MODEL="haiku"),
+             ["claude", "-p", "PROMPT", "--dangerously-skip-permissions", "--model", "haiku"])
+        argv(self.py(code, WIKI_RUNNER="codex", WIKI_MODEL=""),
+             ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--skip-git-repo-check",
+              "-C", str(Path("/w")), "PROMPT"])
+        argv(self.py(code, WIKI_RUNNER="", WIKI_RUNNER_CMD="agent --dir {cwd} --ask {prompt}"),
+             ["agent", "--dir", str(Path("/w")), "--ask", "PROMPT"])
         self.assertEqual(self.py("print(json.dumps([wiki.seconds(x) for x in ('50m', '2h', '90')]))"), [3000, 7200, 90])
         # a quoted placeholder in the env file keeps its inner quotes
         cfg = self.tmp / "config-quotes"
@@ -1027,7 +1055,7 @@ console.log(JSON.stringify(r));
         r = subprocess.run([sys.executable, "-X", "utf8", "-c", f"import sys, json; sys.path.insert(0, {str(CODE)!r}); import wiki; "
                             "from pathlib import Path; print(json.dumps(wiki.runner_command('a b', Path('/w'), '5m')))"],
                            env=dict(env, WIKI_CONFIG=str(cfg)), capture_output=True, text=True)
-        self.assertEqual(json.loads(r.stdout), ["agent", "--ask", "a b"])
+        argv(json.loads(r.stdout), ["agent", "--ask", "a b"])
         # the state dir may not sit inside a protected path: its scratch copies would make that path writable
         got = self.py("try:\n    wiki.sandbox_prefix()\n    print(json.dumps('started'))\n"
                       "except RuntimeError as e:\n    print(json.dumps('overlaps' in str(e)))",
@@ -1390,7 +1418,7 @@ class ImportedHubs(ReaderFixture):
         root = Path(self.env["WIKI_HOME"])
         self.assertIn(f"hub-for:\n  - {self.alpha}\n", git(root, "show", "HEAD:pages/alpha.md"))
         self.page("projects-alpha", self.alpha, "A topic that resembles the heuristic hub.")
-        new = str(Path(self.beta) / "alpha")
+        new = P(Path(self.beta) / "alpha")
         self.memory(new, "new-work.md", "---\nname: New\ndescription: Other alpha\n---\nNew work.\n")
         self.j("import", "--project", new)
         self.assertIn(f"hub-for:\n  - {new}\n", git(root, "show", "HEAD:pages/beta-alpha.md"))
@@ -2520,10 +2548,7 @@ class IntegrateCasing(Base):
 
 class HybridSearchAndMcp(ReaderFixture):
     def make_fake_dejavu(self, name: str, body: str) -> Path:
-        p = self.tmp / name
-        p.write_text("#!/usr/bin/env python3\n" + body)
-        p.chmod(0o755)
-        return p
+        return script(self.tmp / name, body)
 
     def test_read_uses_the_same_page_as_the_search(self):
         self.wiki("init")
@@ -2743,16 +2768,14 @@ class FactPreservation(Base):
         self.j("fold")
         denied = self.j("recall-eval", "--no-dejavu", WIKI_NOTES_ONLY="1", ok=(2,))
         self.assertIn("WIKI_NOTES_ONLY", denied["error"])
-        fake = self.tmp / "fake-dj-eval.py"
-        fake.write_text("#!/usr/bin/env python3\nimport json\n"
-                        "print(json.dumps([{'source': 'wiki', 'name': 'agent-notes-alpha.md'}]))\n")
-        fake.chmod(0o755)
+        fake = script(self.tmp / "fake-dj-eval.py", "import json\n"
+                      "print(json.dumps([{'source': 'wiki', 'name': 'agent-notes-alpha.md'}]))\n")
         data = self.j("recall-eval", "--no-generate", "-n", "5", WIKI_DEJAVU=str(fake))
         self.assertEqual(data["n"], 1)
         for arm in ("keyword", "grep", "dejavu", "hybrid"):
             self.assertEqual(data["arms"]["title"][arm]["hit@1"], 1.0, (arm, data["arms"]["title"]))
         self.assertTrue(Path(data["report"]).is_file())
-        fake.write_text("#!/usr/bin/env python3\nraise SystemExit(1)\n")
+        script(self.tmp / "fake-dj-eval.py", "raise SystemExit(1)\n")
         failed = self.j("recall-eval", "--no-generate", "-n", "5", WIKI_DEJAVU=str(fake))
         self.assertEqual(failed["arms"]["title"]["keyword"]["n"], 1)
         self.assertEqual(failed["arms"]["title"]["hybrid"], {"n": 0})

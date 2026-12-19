@@ -19,7 +19,13 @@ _SNIPPET_RE = re.compile(r"\s+")
 
 def _read_markdown(path: Path) -> str:
     # Pin the file for both frontmatter and body, and never follow a symlink.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if os.name == "nt":  # no O_NOFOLLOW: refuse links and junctions (reparse points) before opening
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError("symlink")
+        fd = os.open(path, os.O_RDONLY | os.O_BINARY)
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError("not a regular file")

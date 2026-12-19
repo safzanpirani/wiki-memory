@@ -1910,9 +1910,9 @@ def sandbox_prefix() -> list[str]:
     run refuses to start; WIKI_SANDBOX=0 runs it unprotected."""
     if os.environ.get("WIKI_SANDBOX", "1") == "0":
         return []
-    state = os.path.realpath(STATE)
+    state = fspath(os.path.realpath(STATE))
     for p in (*protected_paths()[0], *memory_dirs()):
-        real = os.path.realpath(p)
+        real = fspath(os.path.realpath(p))
         if state == real or state.startswith(real + "/") or real.startswith(state + "/"):
             raise RuntimeError(f"WIKI_STATE ({state}) overlaps the protected path {real}: the scratch copies "
                                "would make it writable. Keep the state dir apart from the wiki, the memory "
@@ -1976,10 +1976,10 @@ def seconds(spec: str) -> int:
 WIN_PROMPT_MAX = 20_000  # Windows caps a whole command line at 32,767 characters
 
 
-def prompt_arg(prompt: str) -> str:
-    """The prompt as one argument. On Windows a prompt too long for a command line goes to a file under the
-    state dir, and the argument tells the runner to read it."""
-    if not IS_WIN or len(prompt) <= WIN_PROMPT_MAX:
+def prompt_arg(prompt: str, to_file: bool = False) -> str:
+    """The prompt as one argument. On Windows a prompt too long for a command line, or one bound for a .cmd
+    runner, goes to a file under the state dir, and the argument tells the runner to read it."""
+    if not IS_WIN or (len(prompt) <= WIN_PROMPT_MAX and not to_file):
         return prompt
     d = STATE / "prompts"
     d.mkdir(parents=True, exist_ok=True)
@@ -1988,23 +1988,40 @@ def prompt_arg(prompt: str) -> str:
     return f"Your task is written in the file {fspath(f)}. Read the whole file first, then do exactly what it says."
 
 
+CMD_META = re.compile(r'[%^&|<>"!\r\n]')  # what cmd.exe re-reads in a .cmd script's arguments
+
+
+def is_cmd_script(name: str) -> bool:
+    """Windows: is this program an npm-style .cmd/.bat script, which only cmd.exe can start?"""
+    return IS_WIN and (shutil.which(name) or name).lower().endswith((".cmd", ".bat"))
+
+
 def native_argv(cmd: list[str]) -> list[str]:
-    """The runner as a program Windows can start with this argv. npm installs CLIs as .cmd scripts, which
-    only cmd.exe runs, and cmd.exe would re-parse the multi-line prompt: refuse those, naming the fix."""
+    """The runner as a program Windows can start with this argv: its resolved path. A .cmd script (npm's
+    shims for claude and codex) runs through cmd.exe, which re-reads quotes, %, & and newlines, so it only
+    gets arguments free of those; the prompt then travels in a file (prompt_arg)."""
     if not IS_WIN:
         return cmd
     exe = shutil.which(cmd[0]) or cmd[0]
-    if exe.lower().endswith((".cmd", ".bat")):
-        raise Usage(f"{exe} is a .cmd script, and Windows cannot pass a multi-line prompt through one; install the "
-                    "runner's native .exe (the omp and Claude Code installers ship one), or set WIKI_RUNNER_CMD to "
-                    "an .exe command line")
+    if exe.lower().endswith((".cmd", ".bat")) and any(CMD_META.search(a) for a in cmd[1:]):
+        raise Usage(f"{exe} is a .cmd script, and cmd.exe would re-read these arguments (quotes, %, &, newlines); "
+                    "install the runner's native .exe, or set WIKI_RUNNER_CMD to an .exe command line")
     return [exe, *cmd[1:]]
+
+
+def runner_bin() -> str:
+    """The program the configured runner starts."""
+    if RUNNER == "omp":
+        return split_command(os.environ.get("WIKI_OMP", "omp"))[0]
+    if RUNNER == "custom" and RUNNER_CMD:
+        return RUNNER_CMD[0]
+    return RUNNER
 
 
 def runner_command(prompt: str, cwd: Path, max_time: str, model_name: str = "") -> list[str]:
     """The headless agent command for one model run; it must be free to edit files under cwd."""
     model = ["--model", model_name] if model_name else []
-    prompt = prompt_arg(prompt)
+    prompt = prompt_arg(prompt, to_file=bool(RUNNER) and is_cmd_script(runner_bin()))
     if RUNNER == "claude":
         return native_argv(["claude", "-p", prompt, "--dangerously-skip-permissions", *model])
     if RUNNER == "codex":
@@ -3386,10 +3403,29 @@ def cmd_diff(args) -> int:
     return 0
 
 
+def _win_plain(p: str, want_dir: bool) -> None:
+    """Windows: refuse a symlink or junction (any reparse point) or the wrong kind of entry."""
+    st = os.lstat(p)
+    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or stat.S_ISLNK(st.st_mode):
+        raise OSError(f"{p} is a link")
+    if (stat.S_ISDIR if want_dir else stat.S_ISREG)(st.st_mode) is False:
+        raise OSError(f"{p} is not a {'directory' if want_dir else 'regular file'}")
+
+
 @contextlib.contextmanager
 def undo_parent(path: str, create: bool = False):
-    """Open each directory without following symlinks; pin the parent for the subsequent write."""
+    """Open each directory without following symlinks; pin the parent for the subsequent write. On Windows,
+    which has no directory descriptors, the parent is a path whose every component was checked."""
     parts = path.split("/")
+    if IS_WIN:
+        d = str(WIKI)
+        for part in parts[:-1]:
+            d = os.path.join(d, part)
+            if create and not os.path.lexists(d):
+                os.mkdir(d)
+            _win_plain(d, want_dir=True)
+        yield d, parts[-1]
+        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open(WIKI, flags)
     try:
@@ -3408,9 +3444,26 @@ def undo_parent(path: str, create: bool = False):
         os.close(fd)
 
 
-def undo_file_at(parent: int, name: str) -> tuple[str, str]:
+def _open_at(parent, name: str, flags: int, mode: int = 0o777) -> int:
+    if IS_WIN:
+        return os.open(os.path.join(parent, name), flags | os.O_BINARY, mode)
+    return os.open(name, flags, mode, dir_fd=parent)
+
+
+def _unlink_at(parent, name: str) -> None:
+    if IS_WIN:
+        os.unlink(os.path.join(parent, name))
+    else:
+        os.unlink(name, dir_fd=parent)
+
+
+def undo_file_at(parent, name: str) -> tuple[str, str]:
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        if IS_WIN:
+            _win_plain(os.path.join(parent, name), want_dir=False)
+            fd = _open_at(parent, name, os.O_RDONLY)
+        else:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     except FileNotFoundError:
         return "000000", ""
     with os.fdopen(fd, "rb") as f:
@@ -3419,7 +3472,7 @@ def undo_file_at(parent: int, name: str) -> tuple[str, str]:
             raise OSError("not a regular file")
         result = subprocess.run(["git", "-C", str(WIKI), "hash-object", "--stdin"], stdin=f,
                                 capture_output=True, check=True, text=True)
-        return ("100755" if mode & stat.S_IXUSR else "100644"), result.stdout.strip()
+        return ("100755" if mode & stat.S_IXUSR and not IS_WIN else "100644"), result.stdout.strip()
 
 
 def restore_undo_file(entry: dict) -> Optional[str]:
@@ -3430,22 +3483,25 @@ def restore_undo_file(entry: dict) -> Optional[str]:
             if undo_file_at(parent, name) != entry["expected"]:
                 return "changed after undo was planned"
             if not recreate:
-                os.unlink(name, dir_fd=parent)
+                _unlink_at(parent, name)
                 return None
             blob = entry["content"] if "content" in entry else git_bytes("cat-file", "blob", entry["blob"])
             if blob is None:
                 raise RuntimeError(f"could not read undo blob for {path}")
             tmp = f".wiki-undo-{secrets.token_hex(8)}"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=parent)
+            fd = _open_at(parent, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(blob)
-                    if entry["mode"] == "100755":
+                    if entry["mode"] == "100755" and not IS_WIN:
                         os.fchmod(f.fileno(), os.fstat(f.fileno()).st_mode | stat.S_IXUSR)
-                os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+                if IS_WIN:
+                    os.replace(os.path.join(parent, tmp), os.path.join(parent, name))
+                else:
+                    os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
             finally:
                 try:
-                    os.unlink(tmp, dir_fd=parent)
+                    _unlink_at(parent, tmp)
                 except FileNotFoundError:
                     pass
     except OSError:
@@ -5111,8 +5167,30 @@ def install_bin_windows(remove: bool) -> str:
     return f"wrote {shim}" + add_to_user_path(shim.parent)
 
 
+def account_profile() -> str:
+    """Windows: the signed-in account's profile folder (FOLDERID_Profile), whatever USERPROFILE says."""
+    import ctypes
+    import uuid
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("bytes", ctypes.c_ubyte * 16)]
+
+    guid = GUID()
+    ctypes.memmove(ctypes.byref(guid), uuid.UUID("5E6C858F-0E22-4760-9AFE-EA3317B67173").bytes_le, 16)
+    out = ctypes.c_wchar_p()
+    if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(out)) != 0:
+        return ""
+    try:
+        return out.value or ""
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(out)
+
+
 def add_to_user_path(d: Path) -> str:
-    """Append d to the user's PATH in the registry (new terminals see it); '' when it is already there."""
+    """Append d to the user's PATH in the registry (new terminals see it); '' when it is already there. Only
+    for the account's own home: a redirected home (a test, a second wiki) leaves the account PATH alone."""
+    if fspath(HOME).lower() != fspath(account_profile()).lower():
+        return f" (add {d} to your PATH; {HOME} is not this account's profile, so its PATH was left alone)"
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
                         winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
@@ -5430,7 +5508,7 @@ def cmd_doctor(args) -> int:
     off = os.environ.get("WIKI_SANDBOX", "1") == "0"
     check("sandbox", True if notes_only else (None if off else bool(box)),
           "off (WIKI_SANDBOX=0): model runs are unprotected" if off else (box or "none found"),
-          "wiki config set WIKI_SANDBOX 0   (Windows has no sandbox; model runs still use a scratch copy)" if IS_WIN
+          "" if off else "wiki config set WIKI_SANDBOX 0   (Windows has no sandbox; model runs still use a scratch copy)" if IS_WIN
           else "install bubblewrap" if sys.platform != "darwin" else "")
     files = sum(len(p["files"]) + len(p["gated"]) for p in source_projects()) if have else 0
     covered = coverage()["pct"] if have and files else None

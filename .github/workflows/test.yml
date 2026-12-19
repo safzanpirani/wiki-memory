@@ -13,26 +13,31 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: "3.9"
+            python: "3.10"
           - os: windows-latest
             python: "3.13"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: git identity for the test wikis
+      - name: test tools and git identity for the test wikis
         run: |
+          python -m pip install --quiet pytest pytest-xdist
           git config --global user.name "wiki-memory tests"
           git config --global user.email "tests@example.invalid"
           git config --global init.defaultBranch main
       - name: bubblewrap for the Linux sandbox
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y -qq bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: unit tests
-        # -X utf8: the test process decodes the CLI's UTF-8 output; Windows' default would be the ANSI code page
-        run: python -X utf8 -m unittest tests.test_wiki tests.test_notes_audit tests.test_serve -v
+        # One worker per core, each test class on one worker (classes share a temp wiki).
+        # PYTHONUTF8: pytest's workers and the fake runner read and write UTF-8 like a real runner does;
+        # Windows' default would be the ANSI code page. The short summary comes last in the log.
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest tests/test_wiki.py tests/test_notes_audit.py tests/test_serve.py -n auto --dist loadscope -q -p no:cacheprovider --tb=short -rfE

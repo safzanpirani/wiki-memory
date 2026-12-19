@@ -44,6 +44,18 @@ The script clones this repository to `~/.local/share/wiki-memory/src`, links `wi
 
 From a checkout, `./install.sh` does the same. `./install.sh --dry-run` lists what it would wire and changes nothing. `./install.sh claude-code codex` wires only the agents you name.
 
+### Windows
+
+In PowerShell, with Python 3.9 or newer and Git for Windows installed:
+
+```powershell
+irm https://raw.githubusercontent.com/safzanpirani/wiki-memory/main/install.ps1 | iex
+```
+
+It does what `install.sh` does, with three differences. The command is `wiki.cmd` in `~\.local\bin`, and the installer adds that folder to your user PATH, so open a new terminal afterwards. Hooks call the interpreter and `wiki.py` by full path in UTF-8 mode (`python -X utf8`), written so that Git Bash, PowerShell and cmd.exe all run them. The nightly job is a Task Scheduler task (`wiki-memory-nightly`) that runs while you are logged on.
+
+Windows has no sandbox the CLI can start a model pass in, so the installer sets `WIKI_SANDBOX=0`. The pass still edits a scratch copy, and only the CLI writes the live wiki, but the runner can reach any file your account can. The model runner must be a native `.exe` (omp and Claude Code's native installer ship one): npm's `.cmd` shims cannot take a multi-line prompt on Windows, and `wiki` says so instead of starting them.
+
 | Agent | What the installer changes | When memory loads |
 |---|---|---|
 | Claude Code | a `SessionStart` hook in `~/.claude/settings.json` that runs `wiki hook claude` | session start, resume, clear, after compaction |
@@ -225,7 +237,7 @@ The memory files are never modified. `wiki import --refresh-all` re-imports the 
 
 ## Safety
 
-- **Sandbox.** A model pass runs a headless agent with every tool approved, so it starts inside a sandbox: `sandbox-exec` on macOS, `bwrap` on Linux. The sandbox denies writes to the live wiki, the memory folders, this CLI's code and config, and the instruction, skill and settings files your agents load. Without a sandbox the pass refuses to start; `WIKI_SANDBOX=0` overrides that. The macOS profile also blocks renaming or unlinking the protected paths and their parent folders. The Linux one makes the protected paths read-only where they are and does not stop a run from renaming a parent folder, and it cannot protect a file or memory folder that does not exist yet. Treat it as a guard against a wandering agent, not a hostile one.
+- **Sandbox.** A model pass runs a headless agent with every tool approved, so it starts inside a sandbox: `sandbox-exec` on macOS, `bwrap` on Linux. The sandbox denies writes to the live wiki, the memory folders, this CLI's code and config, and the instruction, skill and settings files your agents load. Without a sandbox the pass refuses to start; `WIKI_SANDBOX=0` overrides that. Windows has none, so its installer sets `WIKI_SANDBOX=0`. The macOS profile also blocks renaming or unlinking the protected paths and their parent folders. The Linux one makes the protected paths read-only where they are and does not stop a run from renaming a parent folder, and it cannot protect a file or memory folder that does not exist yet. Treat it as a guard against a wandering agent, not a hostile one.
 - **Gated pages.** A memory file whose name or description says `DO NOT READ UNLESS …`, and a note saved with `--gated`, becomes a gated page. The CLI copies it verbatim; no model reads it. In the index it appears as its trigger sentence only, it never loads into context, and `wiki search` skips it unless you pass `--gated`.
 - **Redaction.** Token-shaped strings (API keys, GitHub tokens, private key blocks) are replaced with `[REDACTED-SECRET]` in notes before they are written, in the copies a model reads, in run logs, and in every file before it is committed.
 - **Excluded projects.** Directories listed in `~/.config/wiki-memory/exclude.txt`, one per line, are never imported or dreamt over.
@@ -383,7 +395,7 @@ The Python CLI accepts `--json` on each command. Exit codes: 0 ok, 1 failed, 2 u
 - A model rewrites pages, so a fold can drop or blur a detail. `wiki verify`, `wiki diff` and `--page` notes exist for that reason.
 - The token estimate comes from one import with one model. Yours will differ.
 - Token and cost totals in `wiki status` are known only with the omp runner.
-- macOS and Linux. Windows is not supported.
+- macOS, Linux and Windows. On Windows the model passes run without a sandbox (see [Windows](#windows)).
 - Claude Code keeps its own memory files as well. The hook tells the agent to save with `wiki note`; `wiki import --refresh-all` picks up anything it still writes to those files.
 
 ## Tests

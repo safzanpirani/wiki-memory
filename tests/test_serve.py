@@ -179,6 +179,7 @@ class ServeTests(unittest.TestCase):
         self.assertIsNone(data.page_payload("alpha"))
         self.assertEqual(data.search_payload("Private replacement")["results"], [])
 
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGTERM to catch: send_signal(SIGTERM) kills the process outright")
     def test_cli_exits_on_sigterm(self):
         (self.wiki_dir / ".git").mkdir()
         args = [sys.executable, str(ROOT / "wiki.py"), "serve", "--port", "0"]
